@@ -23,7 +23,6 @@
 ## <img src="assets/icons/docs.svg" width="24" height="24"/> Table of Contents
 
 - [Introduction](#-introduction)
-- [Features](#-features)
 - [Tech Stack](#-tech-stack)
 - [Installation](#-installation)
 - [Build From Source](#-build-from-source)
@@ -47,22 +46,6 @@ Behind the scenes, Toonify relies fully on **GitHub Actions for continuous deliv
 Whether you are a CloudStream user who just wants to add the repository, or a developer who wants to study how a multi-module CloudStream extension repo is wired together (Gradle configuration, plugin manifests, CI deployment), this README covers everything you need.
 
 Every top-level provider folder ships its own `build.gradle.kts` with the plugin metadata (description, language, `tvTypes`, icon URL, status, version) and keeps its Kotlin sources under `src/main/kotlin/`, while the root `build.gradle.kts` applies the Android library + CloudStream Gradle plugins and the shared dependency list to every subproject — so individual modules stay small and consistent.
-
----
-
-## <img src="assets/icons/check.svg" width="24" height="24"/> Features
-
-- <img src="assets/icons/check.svg" width="16" height="16"/> **Modular architecture** — every provider lives in its own Gradle module and builds into a separate `.cs3` plugin.
-- <img src="assets/icons/check.svg" width="16" height="16"/> **Independent versioning** — each module carries its own `version` counter, so plugins update individually.
-- <img src="assets/icons/check.svg" width="16" height="16"/> **Multi-language dubbed content** — Hindi and multi-audio tracks across Anime, Movies & Cartoons.
-- <img src="assets/icons/check.svg" width="16" height="16"/> **Anime series & anime movies** — full TV-type coverage including `Anime`, `AnimeMovie` and `Cartoon` categories.
-- <img src="assets/icons/check.svg" width="16" height="16"/> **Multiple server support** — providers expose several playable sources per episode where available.
-- <img src="assets/icons/check.svg" width="16" height="16"/> **Subtitle support** — where the underlying source provides subtitle tracks.
-- <img src="assets/icons/check.svg" width="16" height="16"/> **Cross-platform providers** — modules can be flagged `isCrossPlatform` for wider app compatibility.
-- <img src="assets/icons/check.svg" width="16" height="16"/> **TMDB integration** — backdrop and logo artwork support for a polished browsing experience.
-- <img src="assets/icons/check.svg" width="16" height="16"/> **Fully automated CI/CD** — GitHub Actions builds, manifests and deploys on every push; nothing is released by hand.
-- <img src="assets/icons/check.svg" width="16" height="16"/> **One-URL installation** — the entire catalogue is installable inside CloudStream from a single repository URL.
-- <img src="assets/icons/check.svg" width="16" height="16"/> **Open source (MIT)** — free to study, modify and redistribute under the terms of the MIT license.
 
 ---
 
