@@ -1,0 +1,8 @@
+{
+  "name": "Toonify Stream",
+  "description": "The ultimate CloudStream repository for high-quality Hindi and multi-language dubbed Anime, Movies, and Cartoons.",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/plugins.json"
+  ]
+}
