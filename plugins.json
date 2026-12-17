@@ -1,0 +1,240 @@
+[
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/AniKage.cs3",
+        "status": 1,
+        "version": 8,
+        "name": "AniKage",
+        "internalName": "AniKage",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "AniKage: sub and dub anime series and movies with weekly schedule.",
+        "fileSize": 135055,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
+        "language": "en",
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/refs/heads/main/assets/icons/anikage.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-a1a2aac89b83e9dfa447d947257b544cdf3a93a4e32577fb3e2b574d77f8480f"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/Anikoto.cs3",
+        "status": 1,
+        "version": 7,
+        "name": "Anikoto",
+        "internalName": "Anikoto",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "Anikoto: sub and dub anime series and movies.",
+        "fileSize": 54910,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
+        "language": "en",
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/refs/heads/main/assets/icons/anikoto.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-1bd4b5232c88281d43f1b1fcd385c79c1820fb179cd4ee8abcaad035b767b383",
+        "jarFileSize": 222876,
+        "jarUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/Anikoto.jar",
+        "jarHash": "sha256-a329fa3cb52e0f6c6844fa1174573204d744bfbe5209273a428469294a69300f"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/AniLight.cs3",
+        "status": 1,
+        "version": 12,
+        "name": "AniLight",
+        "internalName": "AniLight",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "AniLight: sub and dub anime series and movies with weekly schedule.",
+        "fileSize": 111106,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
+        "language": "en",
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/refs/heads/main/assets/icons/anilight.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-3aadd97563d8c34a799217fc8821b397f9eca34025d7402db415492ece1b0c00"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/AnimeDekho.cs3",
+        "status": 1,
+        "version": 72,
+        "name": "AnimeDekho",
+        "internalName": "AnimeDekho",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "AnimeDekho: The best place for Hindi Dubbed Anime, Movies & Cartoons.",
+        "fileSize": 122630,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
+        "language": "hi",
+        "tvTypes": [
+            "AnimeMovie",
+            "Anime",
+            "Cartoon"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/refs/heads/main/assets/icons/AnimeDekho.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-dbfd15f78ac750b6ceed54bed084b5a6681296b05f6255791cdef80fad632fa7",
+        "jarFileSize": 587021,
+        "jarUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/AnimeDekho.jar",
+        "jarHash": "sha256-be965b07c1f136968726ff99d035d191f06ff03034c4e2c826c05e2d348bedbc"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/Hianime.cs3",
+        "status": 1,
+        "version": 4,
+        "name": "Hianime",
+        "internalName": "Hianime",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "HiAnime: sub and dub anime series and movies.",
+        "fileSize": 51630,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
+        "language": "en",
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/refs/heads/main/assets/icons/HiAnime.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-8fd29a014ab738a9bcead01356172863ebe4c47de689efad95035239c01b2262",
+        "jarFileSize": 211916,
+        "jarUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/Hianime.jar",
+        "jarHash": "sha256-3860652768f7bbec2b6ca3a345beb03abb32314ae19d8a2cf651af84fe058b54"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/HindiAnimesZone.cs3",
+        "status": 1,
+        "version": 4,
+        "name": "HindiAnimesZone",
+        "internalName": "HindiAnimesZone",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "HindiAnimesZone: multi-audio anime, series, movies and Hindi fan-dubs with GDFlix, FilePress, GDShare and PixelDrain download servers.",
+        "fileSize": 132114,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
+        "language": "hi",
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime",
+            "AnimeMovie",
+            "Cartoon"
+        ],
+        "iconUrl": "https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://hindianimeszone.com/&size=128",
+        "apiVersion": 1,
+        "fileHash": "sha256-b5c5840728d6781e43002a54abe458e84c61f6b97e4789da79f2c44cbd2bbb09"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/MyAnimes.cs3",
+        "status": 1,
+        "version": 31,
+        "name": "MyAnimes",
+        "internalName": "MyAnimes",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "MyAnimes: Hindi, Tamil, Telugu, English multi-audio anime, series and movies.",
+        "fileSize": 135909,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
+        "language": "hi",
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "Cartoon",
+            "TvSeries",
+            "Movie"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/refs/heads/main/assets/icons/myanimes.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-ae64facb2b0fa2c20a484e7a1885b6076a979146a415d7825caba7318bfd0a78"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/Otanox.cs3",
+        "status": 1,
+        "version": 5,
+        "name": "Otanox",
+        "internalName": "Otanox",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "Otanox: Hindi and multi-audio anime, series and movies.",
+        "fileSize": 72753,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
+        "language": "hi",
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/refs/heads/main/assets/icons/otanox.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-9fa613f0d235a23f36ec08354a09b0beea63225b30b6bdc391fd2b1e52a99e91",
+        "jarFileSize": 314756,
+        "jarUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/Otanox.jar",
+        "jarHash": "sha256-35aaa5fa8dac281333b8310c010e32911db0b9c7d9355ba4693c6a0dfecf7c22"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/Tooniboy.cs3",
+        "status": 1,
+        "version": 30,
+        "name": "Tooniboy",
+        "internalName": "Tooniboy",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "Tooniboy: The best place for Hindi & Multi-language Anime, Cartoons and Movies.",
+        "fileSize": 100045,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
+        "language": "hi",
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "Cartoon",
+            "TvSeries"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/refs/heads/main/assets/icons/tooniboy.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-3f8bc19043abb12c8d0e88be14321564ec73bb39c4b04d491328672dbc4ee765",
+        "jarFileSize": 498421,
+        "jarUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/Tooniboy.jar",
+        "jarHash": "sha256-aec5dc22b705cc92e426e724f742c4c0a79da92bd49ea69bceb3a88e2cc8068b"
+    },
+    {
+        "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/Toonstream.cs3",
+        "status": 1,
+        "version": 42,
+        "name": "Toonstream",
+        "internalName": "Toonstream",
+        "authors": [
+            "senkuboy0-cyber"
+        ],
+        "description": "ToonStream: The best place for Multi-Language Anime, Anime Movies & Cartoons.",
+        "fileSize": 84124,
+        "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
+        "language": "hi",
+        "tvTypes": [
+            "AnimeMovie",
+            "Anime",
+            "Cartoon"
+        ],
+        "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/refs/heads/main/assets/icons/toonstream.png",
+        "apiVersion": 1,
+        "fileHash": "sha256-e29bbfcb01b459d416a48ab1657e475c532547cf6f164272f4c1b76b9f6f7559",
+        "jarFileSize": 388851,
+        "jarUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/Toonstream.jar",
+        "jarHash": "sha256-d367e7e9fdff956752915eb6edefaf43629dfe44e34253303922a5c84e8e429a"
+    }
+]
