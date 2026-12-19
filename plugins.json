@@ -117,14 +117,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/HindiAnimesZone.cs3",
         "status": 1,
-        "version": 6,
+        "version": 7,
         "name": "HindiAnimesZone",
         "internalName": "HindiAnimesZone",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "HindiAnimesZone: multi-audio anime, series, movies and Hindi fan-dubs with GDFlix, FilePress, GDShare and PixelDrain download servers.",
-        "fileSize": 127374,
+        "fileSize": 130325,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
         "language": "hi",
         "tvTypes": [
@@ -136,7 +136,7 @@
         ],
         "iconUrl": "https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://hindianimeszone.com/&size=128",
         "apiVersion": 1,
-        "fileHash": "sha256-5bae2b0a2be60945cf044b3fb55680806c4095deb96c6709fe4d23bac48e3775"
+        "fileHash": "sha256-778da26808b1184595742f08220aa89c7b8136741b658dff8dfd71bb08070f2f"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/MyAnimes.cs3",
