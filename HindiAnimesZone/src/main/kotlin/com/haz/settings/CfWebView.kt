@@ -3,8 +3,11 @@ package com.haz.settings
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
+import android.app.UiModeManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -18,16 +21,19 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -49,6 +55,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 
 /**
@@ -59,12 +66,15 @@ import kotlin.coroutines.resume
  *   - 002.hindianimeszone.com    (download1.php pages, "Bot Verification" invisible reCAPTCHA wall)
  *
  * Cookies are stored as a JSON map { host -> cookie header value } so one WebView session
- * can unblock both hosts at the same time.
+ * can unblock both hosts at the same time. A second map stores WHEN the cookies were last
+ * confirmed working, so the bypass logic can tell "fresh cookies" (page is probably fine /
+ * false-positive marker) from "stale cookies" (expired -> reopen the WebView on next block).
  */
 object CfStore {
     private const val P = "haz"
     private val gson = Gson()
     private val mapType = object : TypeToken<MutableMap<String, String>>() {}.type
+    private val timeType = object : TypeToken<MutableMap<String, Long>>() {}.type
 
     /** Hosts this extension is known to need. Cookies for any visited host are saved anyway. */
     val knownHosts = listOf(
@@ -78,6 +88,14 @@ object CfStore {
             gson.fromJson<MutableMap<String, String>>(raw, mapType)
         }.getOrNull() ?: mutableMapOf()
         set(value) = setKey("${P}_cf_cookies", gson.toJson(value))
+
+    /** host -> epoch ms of the last successful cookie save. */
+    private var savedAtMap: MutableMap<String, Long>
+        get() = runCatching {
+            val raw = getKey<String>("${P}_cf_saved_at") ?: return@runCatching null
+            gson.fromJson<MutableMap<String, Long>>(raw, timeType)
+        }.getOrNull() ?: mutableMapOf()
+        set(value) = setKey("${P}_cf_saved_at", gson.toJson(value))
 
     var userAgent: String
         get() = getKey<String>("${P}_cf_ua") ?: ""
@@ -103,6 +121,21 @@ object CfStore {
         cookieMap = map
     }
 
+    /** Records "cookies for this host were confirmed working as of now". */
+    fun markSavedNow(url: String) {
+        val host = hostOf(url)
+        if (host.isBlank()) return
+        val map = savedAtMap
+        map[host] = System.currentTimeMillis()
+        savedAtMap = map
+    }
+
+    /** ms since the last successful cookie save for the host of [url], or null when never saved. */
+    fun cookieAgeMs(url: String): Long? {
+        val at = savedAtMap[hostOf(url)] ?: return null
+        return (System.currentTimeMillis() - at).coerceAtLeast(0L)
+    }
+
     /** Read the live CookieManager for every known host and persist what exists. */
     fun harvestFromCookieManager(extraUrl: String? = null) {
         val urls = buildList {
@@ -111,8 +144,10 @@ object CfStore {
         }
         for (u in urls) {
             runCatching {
-                CookieManager.getInstance().getCookie(u)?.takeIf { it.isNotBlank() }
-                    ?.let { saveCookiesFor(u, it) }
+                CookieManager.getInstance().getCookie(u)?.takeIf { it.isNotBlank() }?.let {
+                    saveCookiesFor(u, it)
+                    markSavedNow(u)
+                }
             }
         }
         runCatching { CookieManager.getInstance().flush() }
@@ -120,6 +155,7 @@ object CfStore {
 
     fun clear() {
         cookieMap = mutableMapOf()
+        savedAtMap = mutableMapOf()
         userAgent = ""
         runCatching {
             val cm = CookieManager.getInstance()
@@ -139,44 +175,133 @@ object CfStore {
 }
 
 /**
- * Opens the WebView at most ONCE PER HOST per app session for automatic use.
- * Blocked pages wait on the same mutex: the first request for a host opens the WebView,
- * the others reuse its cookies. Closing without success does not retry until the app
- * restarts (or the user taps "Open WebView" in the extension settings).
+ * Automatic WebView bypass for every anti-bot wall used on the way:
+ * Cloudflare ("Just a moment"), the site's own "Bot Verification" reCAPTCHA wall,
+ * DDoS-Guard and friends.
+ *
+ * Rules:
+ *  - The WebView opens at most a few times per host per session, but a SUCCESS resets
+ *    the budget, so an expired cookie later in the session opens the WebView again.
+ *  - A parallel request that waited on the mutex reuses the cookies another request
+ *    just solved (no second WebView).
+ *  - Cookies saved within the last minutes make a new "blocked" answer a suspected
+ *    false-positive marker match instead of a real wall (no nagging WebView popups).
  */
 object CfBypass {
     private val mutex = Mutex()
-    private val autoTriedHosts = mutableSetOf<String>()
+    private val autoTries = ConcurrentHashMap<String, Int>()
 
-    // Cloudflare challenge + the site's own "Bot Verification" (lsrecaptcha) wall
-    private val markers = listOf(
-        "just a moment", "cf-chl", "challenge-platform", "attention required",
-        "checking your browser", "bot verification", "lsrecap", "verifying that you are not a robot"
+    /** How many automatic WebView attempts are allowed per host per session (reset on success). */
+    private const val MAX_AUTO_TRIES_PER_HOST = 3
+
+    /** Within this window a fresh "blocked" answer is treated as a false positive, not a real wall. */
+    private const val FRESH_COOKIE_MS = 10 * 60_000L
+
+    // ─────────────────────────────────────────────────────────────────────
+    // STRONG markers: unambiguous challenge / bot-wall fingerprints.
+    // Trusted on ANY status code, because some bot walls answer 200 with a
+    // challenge body. Only page copy or DOM structures a real content page
+    // never contains are listed here.
+    // ─────────────────────────────────────────────────────────────────────
+    private val strongMarkers = listOf(
+        // Cloudflare challenge pages ("Just a moment...", managed challenge, JS drip)
+        "just a moment", "attention required", "checking your browser",
+        "checking if the site connection is secure", "please stand by, while",
+        "we are checking your browser", "one more step",
+        "enable javascript and cookies to continue", "please enable javascript and cookies",
+        "turn javascript on and reload", "javascript is required",
+        "cf-chl", "cf_chl", "__cf_chl", "challenge-platform", "cdn-cgi/challenge-platform",
+        "challenges.cloudflare.com", "cf-browser-verification", "cf-please-wait",
+        "cf-turnstile", "cf-captcha",
+        // Cloudflare copy on block pages
+        "cloudflare ray id", "performance & security by cloudflare", "protected by cloudflare",
+        "ddos protection by cloudflare", "sorry, you have been blocked", "you are unable to access",
+        "error 1020", "error 1015",
+        // human verification copy
+        "verify you are human", "verifying you are human", "confirm you are human",
+        "proving you are human", "are you a robot", "verifying that you are not a robot",
+        "human verification", "verification required", "robot check",
+        "press & hold", "press and hold", "slide to verify",
+        // the site's own WordPress bot wall (invisible reCAPTCHA, "lsrecap" theme helper)
+        "bot verification", "bot check", "browser verification", "security check",
+        "please wait while we verify", "we are verifying", "lsrecap",
+        // Google-style blocks
+        "unusual traffic",
+        // other anti-bot vendors / CDNs
+        "ddos-guard", "ddos protection by", "perimeterx", "px-captcha",
+        "datadome", "data-dome", "kasada", "incapsula incident", "sucuri website firewall",
+        "generated by cloudfront", "big-ip", "akamai reference number", "queue-it",
+        "making sure you're not a bot", "making sure you are not a bot",
+        "javascript challenge", "browser challenge", "js challenge"
+    )
+
+    // ─────────────────────────────────────────────────────────────────────
+    // BROAD markers: trusted ONLY on hard block status codes (403/429/503),
+    // where a real content page can never appear. Everything above plus the
+    // generic words challenge pages use.
+    // ─────────────────────────────────────────────────────────────────────
+    private val broadOnlyMarkers = listOf(
+        "cloudflare", "cloudfront", "incapsula", "imperva", "sucuri", "akamai",
+        "turnstile", "captcha", "recaptcha", "g-recaptcha", "grecaptcha",
+        "hcaptcha", "h-captcha", "ray id", "access denied", "forbidden", "denied",
+        "banned", "blocked", "firewall", "waf", "rate limit", "too many requests",
+        "your ip address", "ip address has been", "ddos", "anubis", "waiting room",
+        "challenge", "verify", "cf-", "protected by"
+    )
+
+    private val hardMarkers = strongMarkers + broadOnlyMarkers
+
+    // markers matched against the PAGE TITLE inside the WebView (poll loop)
+    private val titleMarkers = listOf(
+        "just a moment", "attention required", "checking your browser",
+        "checking if the site connection is secure", "please stand by",
+        "one more step", "bot verification", "verifying", "verification required",
+        "security check", "human verification", "browser verification",
+        "ddos-guard", "ddos protection", "access denied", "denied", "blocked",
+        "captcha", "are you a robot", "not a robot", "please wait", "webpage not available"
     )
 
     fun isBlocked(r: NiceResponse): Boolean {
-        if (r.code != 403 && r.code != 503) return false
-        val t = r.text.lowercase()
-        return markers.any { t.contains(it) }
+        val t = (r.text ?: "").lowercase()
+        return when (r.code) {
+            // hard block statuses: broad markers + empty bodies count
+            403, 429, 503 -> t.isBlank() || hardMarkers.any { t.contains(it) }
+            // challenge bodies can arrive with status 200 as well
+            else -> strongMarkers.any { t.contains(it) }
+        }
     }
 
     fun isChallengeTitle(title: String?): Boolean {
-        val t = title?.lowercase() ?: return true
-        if (t.isBlank()) return true
-        return t.contains("just a moment") || t.contains("attention required") ||
-            t.contains("checking your browser") || t.contains("one more step") ||
-            t.contains("bot verification") || t.contains("verifying")
+        if (title.isNullOrBlank()) return true
+        val t = title.lowercase()
+        return titleMarkers.any { t.contains(it) }
     }
 
     /** @param cookiesBefore the cookies the blocked request was sent with */
     suspend fun solveOnce(url: String, cookiesBefore: String): Boolean = mutex.withLock {
         val host = CfStore.hostOf(url)
-        if (CfStore.cookiesFor(url).isNotBlank() && CfStore.cookiesFor(url) != cookiesBefore) {
-            return@withLock true
+
+        // another parallel request already refreshed the cookies while we waited
+        val nowCookies = CfStore.cookiesFor(url)
+        if (nowCookies.isNotBlank() && nowCookies != cookiesBefore) return@withLock true
+
+        if (!CfStore.autoWebView) return@withLock false
+
+        // cookies were confirmed working very recently but the page still matches a
+        // marker -> assume a false-positive marker match instead of nagging again
+        val age = CfStore.cookieAgeMs(url)
+        if (age != null && age < FRESH_COOKIE_MS) return@withLock false
+
+        val tried = autoTries[host] ?: 0
+        if (tried >= MAX_AUTO_TRIES_PER_HOST) return@withLock false
+        autoTries[host] = tried + 1
+
+        val ok = showAndWait(url)
+        if (ok) {
+            // success resets the budget: a LATER cookie expiry can open the WebView again
+            autoTries.remove(host)
         }
-        if (host in autoTriedHosts || !CfStore.autoWebView) return@withLock false
-        autoTriedHosts.add(host)
-        showAndWait(url)
+        ok
     }
 
     suspend fun showAndWait(url: String): Boolean = withContext(Dispatchers.Main) {
@@ -195,7 +320,19 @@ object CfBypass {
     }
 }
 
-/** Full-screen WebView with a dark top bar: back, URL, menu (open in browser / copy link). No XML. */
+/**
+ * Full-screen verification WebView with a modern dark UI.
+ *  - Top bar: back button, live status chip ("Verifying..." / "Verified" / ...),
+ *    the FULL blocked url (marquee when long), overflow menu
+ *    (open in browser / copy link / reload page).
+ *  - The url shown is the exact url that got blocked (mainpage, search, load or
+ *    loadLinks - whichever request hit the wall).
+ *  - Auto-closes once the challenge is passed and cookies are harvested; a safety
+ *    timeout closes it after 5 minutes so no request can hang forever.
+ *  - ANDROID TV: shows a remote-controlled mouse cursor (D-pad moves it, OK clicks,
+ *    MENU toggles a scroll mode where the arrows scroll the page, BACK navigates).
+ *    No XML - everything is built in code.
+ */
 @SuppressLint("SetJavaScriptEnabled")
 class CfWebViewDialog(
     private val activity: Activity,
@@ -203,69 +340,130 @@ class CfWebViewDialog(
     private val onFinished: (Boolean) -> Unit,
 ) : Dialog(activity, android.R.style.Theme_Black_NoTitleBar) {
 
+    companion object {
+        private const val AUTO_CLOSE_MS = 300_000L        // hard safety timeout: 5 min
+        private const val STUCK_AFTER_MS = 45_000L        // when the "try Reload" hint appears
+        private const val CURSOR_STEP_DP = 34f            // base D-pad cursor step
+        private const val SCROLL_STEP_MULT = 4            // scroll mode moves further per press
+    }
+
     private val handler = Handler(Looper.getMainLooper())
+    private val isTv = detectTv()
+
+    private val accentColor = Color.parseColor("#5B8CFF")
+    private val okColor = Color.parseColor("#4CD964")
+    private val warnColor = Color.parseColor("#FFB05C")
+
     private lateinit var webView: WebView
     private lateinit var urlText: TextView
+    private lateinit var statusChip: TextView
     private lateinit var progressBar: ProgressBar
+    private lateinit var cursor: ImageView
+    private lateinit var footer: TextView
+
+    private var scrollMode = false
     private var saved = false
     private var progressNow = 0
     private var loadedSince = 0L
+    private var shownAt = 0L
+    private var cursorX = 0f
+    private var cursorY = 0f
 
     private fun dp(v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), context.resources.displayMetrics).toInt()
+    private fun dpF(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, context.resources.displayMetrics)
+
+    private fun detectTv(): Boolean = try {
+        val uiMode = (context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)?.currentModeType
+        uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+    } catch (e: Exception) {
+        false
+    }
 
     private fun circle(color: Int) = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
 
     private fun iconButton(icon: Drawable, onClick: (View) -> Unit) = ImageView(context).apply {
         setImageDrawable(icon)
-        background = circle(Color.parseColor("#1C1C1E"))
+        background = circle(Color.parseColor("#1C1C22"))
         scaleType = ImageView.ScaleType.CENTER_INSIDE
-        setPadding(dp(14), dp(14), dp(14), dp(14))
+        setPadding(dp(13), dp(13), dp(13), dp(13))
         isClickable = true
         isFocusable = true
         setOnClickListener(onClick)
+    }
+
+    private fun setChip(text: String, color: Int) {
+        statusChip.text = text
+        statusChip.setTextColor(color)
     }
 
     init {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(Color.parseColor("#07070A"))
         }
 
-        // Top bar
+        // ── Top bar ──────────────────────────────────────────────────────
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            setBackgroundColor(Color.BLACK)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setBackgroundColor(Color.parseColor("#101016"))
         }
-        bar.addView(iconButton(ChevronIcon(dp(2).toFloat())) { goBackOrClose() }, LinearLayout.LayoutParams(dp(50), dp(50)))
+        bar.addView(iconButton(ChevronIcon(dp(2).toFloat())) { goBackOrClose() }, LinearLayout.LayoutParams(dp(46), dp(46)))
+
+        val centerCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        statusChip = TextView(context).apply {
+            text = "Verifying"
+            setTextColor(accentColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            letterSpacing = 0.08f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(30).toFloat()
+                setColor(Color.parseColor("#141A26"))
+            }
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+        }
+        centerCol.addView(statusChip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
         urlText = TextView(context).apply {
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(Color.parseColor("#F2F5FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            gravity = Gravity.CENTER
-            text = prettyUrl(startUrl)
+            ellipsize = TextUtils.TruncateAt.MARQUEE
+            marqueeRepeatLimit = 3
+            isSelected = true
+            text = startUrl
         }
-        bar.addView(urlText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginStart = dp(14); marginEnd = dp(14)
+        centerCol.addView(
+            urlText,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(5) }
+        )
+        bar.addView(centerCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(12); marginEnd = dp(12)
         })
-        bar.addView(iconButton(DotsIcon()) { showMenu(it) }, LinearLayout.LayoutParams(dp(50), dp(50)))
+        bar.addView(iconButton(DotsIcon()) { showMenu(it) }, LinearLayout.LayoutParams(dp(46), dp(46)))
         root.addView(bar)
 
+        // ── Progress line ────────────────────────────────────────────────
         progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
-            progressDrawable?.setTint(Color.parseColor("#4F8CFF"))
+            progressDrawable?.setTint(accentColor)
         }
         root.addView(progressBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)))
 
+        // ── WebView + TV mouse cursor layer ──────────────────────────────
+        val container = FrameLayout(context).apply { setBackgroundColor(Color.BLACK) }
         webView = WebView(context).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.loadsImagesAutomatically = true
             settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            settings.mediaPlaybackRequiresUserGesture = false
             // Use the WebView's own UA without the "wv" marker, and save it with the cookies
             settings.userAgentString = settings.userAgentString
                 .replace("; wv)", ")").replace(" Version/4.0", "")
@@ -281,15 +479,44 @@ class CfWebViewDialog(
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?) = false
                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                    url?.let { urlText.text = prettyUrl(it) }
+                    url?.let { urlText.text = it }
+                }
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    url?.let { urlText.text = it }
+                }
+                override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                    if (request?.isForMainFrame == true) {
+                        setChip("Load failed - check connection / Reload", warnColor)
+                    }
                 }
             }
         }
-        CookieManager.getInstance().apply {
-            setAcceptCookie(true)
-            setAcceptThirdPartyCookies(webView, true)
+        container.addView(
+            webView,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
+        cursor = ImageView(context).apply {
+            setImageDrawable(CursorArrowIcon())
+            visibility = if (isTv) View.VISIBLE else View.GONE
+            elevation = dp(10).toFloat()
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        root.addView(webView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        container.addView(cursor, FrameLayout.LayoutParams(dp(30), dp(30)))
+        root.addView(container, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // ── TV remote help footer ────────────────────────────────────────
+        footer = TextView(context).apply {
+            setTextColor(Color.parseColor("#8A8A92"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(6), dp(8), dp(8))
+            setBackgroundColor(Color.parseColor("#0D0D12"))
+            visibility = if (isTv) View.VISIBLE else View.GONE
+        }
+        root.addView(footer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         setContentView(root)
         setCancelable(true)
@@ -305,6 +532,7 @@ class CfWebViewDialog(
             if (CfStore.userAgent.isBlank()) CfStore.userAgent = webView.settings.userAgentString ?: ""
             onFinished(saved)
         }
+        updateFooter()
     }
 
     override fun show() {
@@ -313,27 +541,57 @@ class CfWebViewDialog(
             setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
             setBackgroundDrawable(ColorDrawable(Color.BLACK))
         }
+        shownAt = System.currentTimeMillis()
         webView.loadUrl(startUrl)
         handler.postDelayed(poll, 1000)
+        handler.postDelayed(autoClose, AUTO_CLOSE_MS)
+        if (isTv) {
+            cursor.post { placeCursorCenter() }
+        }
     }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // auto-close polling
+    // ─────────────────────────────────────────────────────────────────────
 
     /** Closes by itself once the challenge is passed and cookies are stored. */
     private val poll = object : Runnable {
         override fun run() {
             if (saved || !isShowing) return
             val cookies = CookieManager.getInstance().getCookie(webView.url ?: startUrl) ?: ""
-            val okPage = progressNow >= 100 && !CfBypass.isChallengeTitle(webView.title)
+            val challenge = CfBypass.isChallengeTitle(webView.title)
+            val okPage = progressNow >= 100 && !challenge
             val stable = loadedSince > 0 && System.currentTimeMillis() - loadedSince > 2500
             if (okPage && cookies.isNotBlank() && (cookies.contains("cf_clearance") || stable)) {
                 save()
                 return
             }
+            val elapsed = System.currentTimeMillis() - shownAt
+            when {
+                progressNow in 1..99 -> setChip("Loading page", accentColor)
+                challenge -> if (elapsed > STUCK_AFTER_MS) {
+                    setChip("Still blocked - menu: Reload / browser", warnColor)
+                } else {
+                    setChip("Verifying - do not close", accentColor)
+                }
+                else -> setChip("Page loaded - checking cookies", okColor)
+            }
             handler.postDelayed(this, 1000)
+        }
+    }
+
+    /** Safety net: never let a verification request hang forever. */
+    private val autoClose = Runnable {
+        if (!saved && isShowing) {
+            setChip("Timed out", warnColor)
+            Toast.makeText(context, "Verification did not complete", Toast.LENGTH_SHORT).show()
+            runCatching { dismiss() }
         }
     }
 
     private fun save() {
         saved = true
+        setChip("Verified - closing", okColor)
         CookieManager.getInstance().flush()
         CfStore.harvestFromCookieManager(webView.url ?: startUrl)
         CfStore.userAgent = webView.settings.userAgentString ?: ""
@@ -341,14 +599,15 @@ class CfWebViewDialog(
         handler.postDelayed({ runCatching { dismiss() } }, 700)
     }
 
+    // ─────────────────────────────────────────────────────────────────────
+    // navigation / menu
+    // ─────────────────────────────────────────────────────────────────────
+
     private fun goBackOrClose() {
         if (webView.canGoBack()) webView.goBack() else dismiss()
     }
 
     private fun currentUrl() = webView.url ?: startUrl
-
-    /** Domain only (no scheme, www or path), shown in the middle of the bar. */
-    private fun prettyUrl(u: String) = (Uri.parse(u).host ?: u.substringAfter("://").substringBefore("/")).removePrefix("www.")
 
     private fun showMenu(anchor: View) {
         val box = LinearLayout(context).apply {
@@ -356,7 +615,7 @@ class CfWebViewDialog(
             setPadding(dp(8), dp(10), dp(8), dp(10))
             background = GradientDrawable().apply {
                 cornerRadius = dp(26).toFloat()
-                setColor(Color.parseColor("#111111"))
+                setColor(Color.parseColor("#14141B"))
             }
             elevation = dp(12).toFloat()
         }
@@ -388,12 +647,147 @@ class CfWebViewDialog(
             cm.setPrimaryClip(android.content.ClipData.newPlainText("link", currentUrl()))
             Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
         }
+        item(ReloadIcon(dp(2).toFloat()), "Reload page") {
+            runCatching { webView.reload() }
+        }
         popup = PopupWindow(box, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true).apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             elevation = dp(12).toFloat()
             isOutsideTouchable = true
         }
         popup.showAsDropDown(anchor, 0, dp(4), Gravity.END)
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Android TV: remote-controlled mouse cursor
+    // ─────────────────────────────────────────────────────────────────────
+
+    private fun isTvNavKey(code: Int) = when (code) {
+        KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+        KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+        KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BACK -> true
+        else -> false
+    }
+
+    /**
+     * Intercepts every remote key before the WebView can react to it.
+     * Arrows move the software cursor (faster the longer the key is held),
+     * OK clicks at the cursor, MENU toggles scroll mode, BACK navigates.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (isTv && isTvNavKey(event.keyCode)) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_UP -> { onArrow(0f, -1f, event.repeatCount); return true }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> { onArrow(0f, 1f, event.repeatCount); return true }
+                    KeyEvent.KEYCODE_DPAD_LEFT -> { onArrow(-1f, 0f, event.repeatCount); return true }
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> { onArrow(1f, 0f, event.repeatCount); return true }
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        if (event.repeatCount == 0) onCenter()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_MENU -> {
+                        if (event.repeatCount == 0) toggleScrollMode()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_BACK -> {
+                        if (event.repeatCount == 0) goBackOrClose()
+                        return true
+                    }
+                }
+            }
+            return true   // consume the matching ACTION_UP as well
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun onArrow(dx: Float, dy: Float, repeatCount: Int) {
+        // holding the key accelerates: up to ~4.6x the base step
+        val stepPx = dpF(CURSOR_STEP_DP * (1f + minOf(repeatCount, 8) * 0.45f))
+        if (scrollMode) {
+            webView.flingScroll((dx * stepPx).toInt() * SCROLL_STEP_MULT, (dy * stepPx).toInt() * SCROLL_STEP_MULT)
+        } else {
+            moveCursor(dx * stepPx, dy * stepPx)
+        }
+    }
+
+    private fun onCenter() {
+        if (scrollMode) {
+            toggleScrollMode()
+        } else {
+            clickAtCursor()
+        }
+    }
+
+    private fun toggleScrollMode() {
+        scrollMode = !scrollMode
+        Toast.makeText(
+            context,
+            if (scrollMode) "Scroll mode: arrows scroll the page"
+            else "Cursor mode: arrows move the pointer",
+            Toast.LENGTH_SHORT
+        ).show()
+        updateFooter()
+    }
+
+    private fun updateFooter() {
+        if (!isTv) return
+        footer.text = if (scrollMode) {
+            "Scroll mode   Arrows: scroll   OK / MENU: back to cursor"
+        } else {
+            "Arrows: move cursor   OK: click   MENU: scroll mode   BACK: back"
+        }
+    }
+
+    private fun placeCursorCenter() {
+        val w = webView.width.toFloat()
+        val h = webView.height.toFloat()
+        if (w <= 0f || h <= 0f) {
+            handler.postDelayed({ placeCursorCenter() }, 100)
+            return
+        }
+        cursorX = w * 0.5f
+        cursorY = h * 0.5f
+        applyCursorPos()
+    }
+
+    private fun moveCursor(dx: Float, dy: Float) {
+        val w = webView.width.toFloat().coerceAtLeast(1f)
+        val h = webView.height.toFloat().coerceAtLeast(1f)
+        cursorX = (cursorX + dx).coerceIn(0f, w - 4f)
+        cursorY = (cursorY + dy).coerceIn(0f, h - 4f)
+        applyCursorPos()
+    }
+
+    private fun applyCursorPos() {
+        cursor.translationX = cursorX
+        cursor.translationY = cursorY
+    }
+
+    /** Click animation + a real touch (DOWN, short pause, UP) dispatched into the WebView. */
+    private fun clickAtCursor() {
+        cursor.animate().scaleX(0.75f).scaleY(0.75f).setDuration(70).withEndAction {
+            cursor.animate().scaleX(1f).scaleY(1f).setDuration(90).start()
+        }.start()
+
+        val x = cursorX
+        val y = cursorY
+        val now = SystemClock.uptimeMillis()
+        runCatching {
+            val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0)
+            webView.dispatchTouchEvent(down)
+            down.recycle()
+        }
+        handler.postDelayed({
+            if (!isShowing) return@postDelayed
+            val t = SystemClock.uptimeMillis()
+            runCatching {
+                val up = MotionEvent.obtain(t, t, MotionEvent.ACTION_UP, x, y, 0)
+                webView.dispatchTouchEvent(up)
+                up.recycle()
+            }
+        }, 90)
     }
 }
 
@@ -433,6 +827,18 @@ class DotsIcon : LineIcon(0f) {
     }
 }
 
+class ReloadIcon(stroke: Float) : LineIcon(stroke * 1.25f) {
+    override fun draw(canvas: Canvas) {
+        val rect = RectF(x(0.20f), y(0.20f), x(0.80f), y(0.80f))
+        canvas.drawArc(rect, -30f, 300f, false, paint)
+        canvas.drawPath(Path().apply {
+            moveTo(x(0.84f), y(0.14f))
+            lineTo(x(0.84f), y(0.42f))
+            lineTo(x(0.56f), y(0.42f))
+        }, paint)
+    }
+}
+
 class ExternalIcon(stroke: Float) : LineIcon(stroke) {
     override fun draw(canvas: Canvas) {
         canvas.drawPath(Path().apply {
@@ -456,4 +862,47 @@ class LinkIcon(stroke: Float) : LineIcon(stroke) {
         canvas.drawRoundRect(RectF(x(0.46f), y(0.37f), x(0.94f), y(0.63f)), r, r, paint)
         canvas.restore()
     }
+}
+
+/**
+ * Classic mouse-pointer arrow with a dark outline so it is visible on any page.
+ * The tip sits at the top-left of the bounds - that tip is the click hotspot.
+ */
+class CursorArrowIcon : Drawable() {
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    override fun draw(canvas: Canvas) {
+        val w = bounds.width().toFloat()
+        val h = bounds.height().toFloat()
+        if (w <= 0f || h <= 0f) return
+        edge.strokeWidth = w * 0.09f
+        val p = Path().apply {
+            moveTo(w * 0.14f, h * 0.06f)
+            lineTo(w * 0.14f, h * 0.72f)
+            lineTo(w * 0.33f, h * 0.57f)
+            lineTo(w * 0.45f, h * 0.88f)
+            lineTo(w * 0.56f, h * 0.84f)
+            lineTo(w * 0.44f, h * 0.54f)
+            lineTo(w * 0.68f, h * 0.52f)
+            close()
+        }
+        canvas.drawPath(p, edge)
+        canvas.drawPath(p, fill)
+    }
+
+    override fun setAlpha(alpha: Int) { fill.alpha = alpha; edge.alpha = alpha }
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        fill.colorFilter = colorFilter; edge.colorFilter = colorFilter
+    }
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity() = PixelFormat.TRANSLUCENT
 }

@@ -1,4 +1,4 @@
-version = 4
+version = 5
 
 cloudstream {
     language = "hi"
@@ -23,5 +23,4 @@ cloudstream {
     iconUrl = "https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://hindianimeszone.com/&size=128"
 }
 
-// no external dependencies: the local range proxy is a self-contained
-// raw-socket HTTP/1.1 server written in plain Kotlin (see GDriveRangeProxy.kt).
+// no external dependencies

@@ -74,8 +74,7 @@ suspend fun resolveFinalUrl(startUrl: String, referer: String? = null): String? 
 // Buttons: DIRECT SERVER [MGT], FAST CLOUD / ZIPDISK (+ .zip trim),
 // CLOUD DOWNLOAD (R2), PixelDrain, GoFile [Multiup -> goflix.sbs],
 // Instant DL (busycdn.instadl.rest -> fastdl-one.pages.dev -> googleusercontent,
-//            served by UploadServer which ignores Range -> played through
-//            the local GDriveRangeProxy so ExoPlayer can seek).
+//            emitted directly as the resolved googleusercontent url).
 // Link name format: "Gdflix [source]"
 // ─────────────────────────────────────────────────────────────
 
@@ -122,7 +121,7 @@ open class GdflixBase : ExtractorApi() {
                     // Instant DL: 302 chain ends at fastdl-one.pages.dev/?url=<googleusercontent>
                     text.contains("Instant DL", ignoreCase = true) -> {
                         resolveGdflixInstant(abs)?.let { guc ->
-                            emit(GDriveProxy.playable(guc), "instant")
+                            emit(guc, "instant")
                         }
                     }
 
@@ -561,8 +560,7 @@ class FilepressHandle : FilepressBase() {
 //                                   (s = sha256(sha256(t:ts:dl_gate):t[0:16]:ts), Turnstile gated)
 //        #filepress-download-btn -> POST /download/<token>/filepress/ (often disabled server-side)
 //
-// Instant Download URLs are served by the same Range-less UploadServer family as
-// GDFlix instant links -> played through the local GDriveRangeProxy.
+// Instant Download URLs resolve to a direct googleusercontent url -> emitted as-is.
 // Stream (blogger) URLs answer 206 directly -> emitted as-is.
 // Link name format: "GDShare [Instant]" / "GDShare [Stream 720p]" / "GDShare [gofile]"
 // ─────────────────────────────────────────────────────────────
@@ -619,7 +617,7 @@ open class GDShareBase : ExtractorApi() {
                 if (!instantHref.isNullOrBlank()) {
                     val instantUrl = if (instantHref.startsWith("http")) instantHref else "$pageHost${instantHref.ensureLeadingSlash()}"
                     resolveGdshareInstant(instantUrl)?.let { guc ->
-                        emit(GDriveProxy.playable(guc), "Instant")
+                        emit(guc, "Instant")
                     }
                 }
             }

@@ -30,7 +30,8 @@ import java.util.concurrent.ConcurrentHashMap
  *             with a.download-480p/720p/1080p links to
  *             https://002.hindianimeszone.com/download1.php?code=<code>&q=<quality>
  * Download:   download1.php pages are "Bot Verification" (invisible reCAPTCHA) walled;
- *             the CfBypass WebView solves it once per host and the cookie is reused.
+ *             the CfBypass WebView solves it per host, auto-reopens whenever the saved
+ *             cookies stop working, and the cookie is reused between requests.
  *             The page lists a.server-btn links (GDFlix, MEGA, GDShare, FilePress, PixelDrain)
  *             which are resolved by the extractors in Extractor.kt.
  */
@@ -403,7 +404,7 @@ class HindiAnimesZoneProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse {
         val document = try {
-            cfGet(url).document
+            cfGet(url, allowWebView = true).document
         } catch (e: Exception) {
             return newMovieLoadResponse("Error", url, TvType.Movie, "")
         }
@@ -499,10 +500,6 @@ class HindiAnimesZoneProvider : MainAPI() {
             .filter { it.startsWith("http") }
             .distinct()
         if (urls.isEmpty()) return false
-
-        // localhost proxy urls are unreachable for cast receivers (Chromecast / TV);
-        // emit direct urls there instead (seeking is lost, playback is not)
-        GDriveProxy.forceDirect = isCasting
 
         // one parallel chain per quality page (a movie usually has 3-4)
         val results = coroutineScope {

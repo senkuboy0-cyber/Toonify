@@ -52,6 +52,13 @@ class SettingsDialog(context: Context, private val siteName: String, private val
         setOnClickListener { onClick() }
     }
 
+    private fun ageLabel(ms: Long): String = when {
+        ms < 60_000L -> "just now"
+        ms < 3_600_000L -> "${ms / 60_000L}m ago"
+        ms < 86_400_000L -> "${ms / 3_600_000L}h ago"
+        else -> "${ms / 86_400_000L}d ago"
+    }
+
     init {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         val root = LinearLayout(context).apply {
@@ -93,14 +100,6 @@ class SettingsDialog(context: Context, private val siteName: String, private val
             }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) })
 
-        root.addView(button("Open Download Server WebView", true) {
-            CoroutineScope(Dispatchers.Main).launch {
-                val ok = CfBypass.showAndWait("https://002.hindianimeszone.com/")
-                refreshStatus()
-                if (ok) Toast.makeText(context, "Cookies saved", Toast.LENGTH_SHORT).show()
-            }
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
-
         root.addView(button("Clear cookies", false) {
             CfStore.clear()
             refreshStatus()
@@ -125,9 +124,14 @@ class SettingsDialog(context: Context, private val siteName: String, private val
     }
 
     private fun refreshStatus() {
-        val saved = CfStore.cookiesFor(siteUrl).isNotBlank() ||
-            CfStore.cookiesFor("https://002.hindianimeszone.com/").isNotBlank()
-        status.text = if (saved) "Cookies saved" else "No cookies saved"
-        status.setTextColor(if (saved) Color.parseColor("#4CD964") else Color.parseColor("#A0A0A5"))
+        val dlHost = "https://002.hindianimeszone.com/"
+        val anySaved = CfStore.cookiesFor(siteUrl).isNotBlank() || CfStore.cookiesFor(dlHost).isNotBlank()
+        val age = listOfNotNull(CfStore.cookieAgeMs(siteUrl), CfStore.cookieAgeMs(dlHost)).minOrNull()
+        status.text = when {
+            !anySaved -> "No cookies saved"
+            age != null -> "Cookies saved - ${ageLabel(age)}"
+            else -> "Cookies saved"
+        }
+        status.setTextColor(if (anySaved) Color.parseColor("#4CD964") else Color.parseColor("#A0A0A5"))
     }
 }
