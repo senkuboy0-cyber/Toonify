@@ -200,7 +200,10 @@ class SettingsDialog(context: Context, private val siteName: String, private val
             ViewGroup.LayoutParams.WRAP_CONTENT
         )
         // TV: put the focus on the first row right away so the remote works immediately
-        if (isTv) rows.firstOrNull()?.post { it.requestFocus() }
+        if (isTv) {
+            val first = rows.firstOrNull()
+            first?.post { first.requestFocus() }
+        }
     }
 
     /** Manual focus order: next/previous row, wrapping around. */
@@ -217,7 +220,7 @@ class SettingsDialog(context: Context, private val siteName: String, private val
      * (no focused view yet / no focusable found in that direction), we do it
      * ourselves so the remote can never get stuck.
      */
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         when (keyCode) {
             KeyEvent.KEYCODE_DPAD_UP -> { moveFocus(-1); return true }
             KeyEvent.KEYCODE_DPAD_DOWN -> { moveFocus(1); return true }
