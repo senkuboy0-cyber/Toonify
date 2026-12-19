@@ -271,14 +271,37 @@ object CfBypass {
         }
     }
 
+    /**
+     * True only for pages a REAL bot-wall serves - never for a fine content page
+     * that merely mentions a marker word somewhere. Detected by the challenge
+     * <title> ("Just a moment...", "Bot Verification", ...) or the site's own
+     * lsrecap verification form.
+     *
+     * When this is true, the fresh-cookie false-positive guard inside
+     * [solveOnce] is overridden: a real wall means the saved cookies are
+     * expired or useless, so the WebView must open again.
+     */
+    fun isHardWall(r: NiceResponse): Boolean {
+        val t = (r.text ?: "").lowercase()
+        if (t.isBlank()) return false
+        // the "Bot Verification" (lsrecap) wall of hindianimeszone.com
+        if (t.contains("lsrecaptcha-form")) return true
+        // any challenge page title a fine content page can never have
+        val title = Regex("<title[^>]*>([^<]{0,120})</title>").find(t)?.groupValues?.get(1)?.trim()
+        return !title.isNullOrBlank() && isChallengeTitle(title)
+    }
+
     fun isChallengeTitle(title: String?): Boolean {
         if (title.isNullOrBlank()) return true
         val t = title.lowercase()
         return titleMarkers.any { t.contains(it) }
     }
 
-    /** @param cookiesBefore the cookies the blocked request was sent with */
-    suspend fun solveOnce(url: String, cookiesBefore: String): Boolean = mutex.withLock {
+    /** @param cookiesBefore the cookies the blocked request was sent with
+     *  @param hardWall true when the response is a real wall page (challenge
+     *         title / lsrecap form) - then the fresh-cookie guard is skipped,
+     *         because it means the saved cookies are expired, not a false positive */
+    suspend fun solveOnce(url: String, cookiesBefore: String, hardWall: Boolean = false): Boolean = mutex.withLock {
         val host = CfStore.hostOf(url)
 
         // another parallel request already refreshed the cookies while we waited
@@ -288,9 +311,10 @@ object CfBypass {
         if (!CfStore.autoWebView) return@withLock false
 
         // cookies were confirmed working very recently but the page still matches a
-        // marker -> assume a false-positive marker match instead of nagging again
+        // marker -> assume a false-positive marker match instead of nagging again.
+        // A real wall page overrides this: expired cookies must reopen the WebView.
         val age = CfStore.cookieAgeMs(url)
-        if (age != null && age < FRESH_COOKIE_MS) return@withLock false
+        if (!hardWall && age != null && age < FRESH_COOKIE_MS) return@withLock false
 
         val tried = autoTries[host] ?: 0
         if (tried >= MAX_AUTO_TRIES_PER_HOST) return@withLock false

@@ -39,6 +39,10 @@ import java.util.concurrent.ConcurrentHashMap
  *             request refreshed them in the meantime.
  *             The page lists a.server-btn links (GDFlix, MEGA, GDShare, FilePress, PixelDrain)
  *             which are resolved by the extractors in Extractor.kt.
+ *
+ * Download-link markup (verified against the live site):
+ *             div.episode > span.episode-title + span.language + div.button-group (older: div.btn-group)
+ *             > a.download-480p/720p/1080p.server-btn[href=https://002.hindianimeszone.com/download1.php?file=...]
  */
 class HindiAnimesZoneProvider : MainAPI() {
     override var mainUrl = "https://hindianimeszone.com"
@@ -113,7 +117,7 @@ class HindiAnimesZoneProvider : MainAPI() {
         if (!CfBypass.isBlocked(r)) return r
 
         val solved = if (isDownloadUrl(url)) {
-            CfBypass.solveOnce(url, sentCookies)
+            CfBypass.solveOnce(url, sentCookies, hardWall = CfBypass.isHardWall(r))
         } else {
             val now = CfStore.cookiesFor(url)
             now.isNotBlank() && now != sentCookies
@@ -210,6 +214,10 @@ class HindiAnimesZoneProvider : MainAPI() {
      * Parses every div.episode that carries download links. Only DIRECT children count:
      * some posts wrap the blocks inside another div.episode (nested copies), and the
      * "How to Download" guide block uses the same class without any links.
+     *
+     * The site wraps the quality buttons in a div whose class is "button-group"
+     * (older posts use "btn-group") - both are accepted, plus a fallback that
+     * takes any child div containing download1.php anchors.
      */
     private fun parseEpisodeBlocks(doc: Document): List<EpisodeBlock> {
         return doc.select("div.episode").mapNotNull { el ->
@@ -220,10 +228,14 @@ class HindiAnimesZoneProvider : MainAPI() {
                 it.tagName() == "span" && it.hasClass("language")
             }
             val group = el.children().firstOrNull {
-                it.tagName() == "div" && it.hasClass("btn-group")
+                it.tagName() == "div" && (it.hasClass("button-group") || it.hasClass("btn-group"))
+            } ?: el.children().firstOrNull { div ->
+                div.tagName() == "div" && div.select("a[href]")
+                    .any { it.attr("href").contains("download1.php", ignoreCase = true) }
             } ?: return@mapNotNull null
 
-            val links = group.select("a[href]").map { it.attr("href").trim() }
+            val links = group.select("a[href]")
+                .map { it.attr("abs:href").ifBlank { it.attr("href") }.trim() }
                 .filter { it.contains("download1.php", ignoreCase = true) }
             if (links.isEmpty()) return@mapNotNull null
 
@@ -440,6 +452,16 @@ class HindiAnimesZoneProvider : MainAPI() {
             ?: posterCache[key(url)]
 
         val blocks = parseEpisodeBlocks(document)
+
+        // Details-page pre-solve: the post page just gave us the download1.php urls.
+        // Take ANY ONE of them and fetch it once now - if the download host is
+        // bot-walled, the CfBypass WebView opens right HERE (at load time), solves
+        // the wall once, and loadLinks later reuses the fresh cookies for every
+        // quality page instead of failing silently.
+        blocks.flatMap { it.links }.firstOrNull()?.let { firstLink ->
+            runCatching { cfGet(firstLink, referer = "$mainUrl/") }
+        }
+
         val isSeries = blocks.any { it.title != null }
 
         val tmdbDetails = fetchTmdbDetails(clean, isSeries, year)
