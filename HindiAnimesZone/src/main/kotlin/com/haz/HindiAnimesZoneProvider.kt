@@ -18,20 +18,25 @@ import java.util.concurrent.ConcurrentHashMap
  * hindianimeszone.com - multi-audio anime, series, movies and Hindi fan-dubs.
  *
  * Site map (WordPress, "haz-*" theme):
- *   Latest releases   https://hindianimeszone.com/?haz_all_posts=1   (bot-walled, WebView)
+ *   Latest releases   https://hindianimeszone.com/?haz_all_posts=1
  *   Series            https://hindianimeszone.com/category/series/   (paged /page/N/)
  *   Movies            https://hindianimeszone.com/category/movie/
  *   Fandub            https://hindianimeszone.com/category/hindi_fandub/
- *   Search            https://hindianimeszone.com/?s=<query>          (bot-walled, WebView)
+ *   Search            https://hindianimeszone.com/?s=<query>
  *
  * Cards:      article.haz-card -> a.haz-card-art (href + img data-src), .haz-card-title a
  * Post page:  h1 title, .haz-synopsis-text plot, og:image poster,
  *             div.episode blocks -> span.episode-title (series) or plain .btn-group (movie)
  *             with a.download-480p/720p/1080p links to
  *             https://002.hindianimeszone.com/download1.php?code=<code>&q=<quality>
- * Download:   download1.php pages are "Bot Verification" (invisible reCAPTCHA) walled;
- *             the CfBypass WebView solves it per host, auto-reopens whenever the saved
- *             cookies stop working, and the cookie is reused between requests.
+ * Download:   download1.php pages (https://002.hindianimeszone.com/download1.php?...)
+ *             are the ONLY Cloudflare-walled pages of this site. Wherever one of
+ *             those download urls is used - load OR loadLinks, wherever the code
+ *             works with it - the CfBypass WebView opens for it, solves the
+ *             "Bot Verification" wall once per host and auto-reopens whenever the
+ *             saved cookies stop working. Mainpage, search and load pages NEVER
+ *             open the WebView; they just retry with refreshed cookies if another
+ *             request refreshed them in the meantime.
  *             The page lists a.server-btn links (GDFlix, MEGA, GDShare, FilePress, PixelDrain)
  *             which are resolved by the extractors in Extractor.kt.
  */
@@ -86,17 +91,28 @@ class HindiAnimesZoneProvider : MainAPI() {
         return h
     }
 
+    /** download1.php pages on the numbered subhosts are the only Cloudflare-walled pages. */
+    private fun isDownloadUrl(url: String): Boolean {
+        if (url.contains("download1.php", ignoreCase = true)) return true
+        val host = CfStore.hostOf(url)
+        return host != "hindianimeszone.com" && host.endsWith(".hindianimeszone.com")
+    }
+
     /**
-     * GET with the saved cookies. Blocked pages (Cloudflare "Just a moment" or the
-     * site's "Bot Verification" reCAPTCHA wall) open the WebView automatically
-     * (once per host per session) when [allowWebView] is true, then retry once.
+     * GET with the saved cookies.
+     *
+     * Only download urls (002.hindianimeszone.com/download1.php...) may open the
+     * WebView on a block - and they do so wherever they are used (load OR loadLinks).
+     * Every other url (mainpage, search, post pages) NEVER opens the WebView: on a
+     * block it only retries once when a parallel request has refreshed the cookies
+     * in the meantime.
      */
-    private suspend fun cfGet(url: String, referer: String? = null, allowWebView: Boolean = false): NiceResponse {
+    private suspend fun cfGet(url: String, referer: String? = null): NiceResponse {
         val sentCookies = CfStore.cookiesFor(url)
         val r = app.get(url, headers = headersFor(url, referer), timeout = 60)
         if (!CfBypass.isBlocked(r)) return r
 
-        val solved = if (allowWebView) {
+        val solved = if (isDownloadUrl(url)) {
             CfBypass.solveOnce(url, sentCookies)
         } else {
             val now = CfStore.cookiesFor(url)
@@ -126,7 +142,7 @@ class HindiAnimesZoneProvider : MainAPI() {
             else -> "${request.data.trimEnd('/')}/page/$page/"
         }
 
-        val doc = cfGet(url, allowWebView = true).document
+        val doc = cfGet(url).document
         var items = parseCards(doc)
 
         // alternative pagination format for the custom "all posts" template
@@ -144,7 +160,7 @@ class HindiAnimesZoneProvider : MainAPI() {
     override suspend fun search(query: String, page: Int): SearchResponseList? {
         val q = encodeUri(query)
         val url = if (page <= 1) "$mainUrl/?s=$q" else "$mainUrl/?s=$q&paged=$page"
-        val doc = cfGet(url, allowWebView = true).document
+        val doc = cfGet(url).document
         val items = parseCards(doc)
         return newSearchResponseList(items, items.size >= 20)
     }
@@ -404,7 +420,7 @@ class HindiAnimesZoneProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse {
         val document = try {
-            cfGet(url, allowWebView = true).document
+            cfGet(url).document
         } catch (e: Exception) {
             return newMovieLoadResponse("Error", url, TvType.Movie, "")
         }
@@ -522,7 +538,7 @@ class HindiAnimesZoneProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val doc = cfGet(pageUrl, referer = "$mainUrl/", allowWebView = true).document
+        val doc = cfGet(pageUrl, referer = "$mainUrl/").document
         var found = false
         for (btn in doc.select("a.server-btn[href]")) {
             val link = btn.attr("href").trim()
