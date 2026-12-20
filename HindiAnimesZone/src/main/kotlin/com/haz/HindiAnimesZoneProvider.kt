@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.NiceResponse
 import com.haz.settings.CfBypass
 import com.haz.settings.CfStore
+import com.haz.settings.WvLog
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -113,16 +114,26 @@ class HindiAnimesZoneProvider : MainAPI() {
      */
     private suspend fun cfGet(url: String, referer: String? = null): NiceResponse {
         val sentCookies = CfStore.cookiesFor(url)
+        WvLog.i("cfGet", "GET $url | sentCookies=[${WvLog.cookieNames(sentCookies)}]")
         val r = app.get(url, headers = headersFor(url, referer), timeout = 60)
         if (!CfBypass.isBlocked(r)) return r
 
         val solved = if (isDownloadUrl(url)) {
+            WvLog.i("cfGet", "$url is a DOWNLOAD url -> WebView is ALLOWED here")
             CfBypass.solveOnce(url, sentCookies, hardWall = CfBypass.isHardWall(r))
         } else {
             val now = CfStore.cookiesFor(url)
+            WvLog.e("cfGet", "$url is NOT a download url -> WebView NEVER opens here; only retrying if cookies were refreshed by another request meanwhile")
             now.isNotBlank() && now != sentCookies
         }
-        return if (solved) app.get(url, headers = headersFor(url, referer), timeout = 60) else r
+        return if (solved) {
+            val r2 = app.get(url, headers = headersFor(url, referer), timeout = 60)
+            WvLog.i("cfGet", "RETRY $url after solve -> code=${r2.code}${if (CfBypass.isBlocked(r2)) " STILL BLOCKED" else " OK"}")
+            r2
+        } else {
+            WvLog.e("cfGet", "solve failed for $url -> returning the BLOCKED page (code=${r.code})")
+            r
+        }
     }
 
     // =========================================================================
@@ -431,9 +442,11 @@ class HindiAnimesZoneProvider : MainAPI() {
     // =========================================================================
 
     override suspend fun load(url: String): LoadResponse {
+        WvLog.i("load", "details page: $url")
         val document = try {
             cfGet(url).document
         } catch (e: Exception) {
+            WvLog.e("load", "details page request FAILED: ${e.message}")
             return newMovieLoadResponse("Error", url, TvType.Movie, "")
         }
 
@@ -453,13 +466,35 @@ class HindiAnimesZoneProvider : MainAPI() {
 
         val blocks = parseEpisodeBlocks(document)
 
+        // structure diagnostics: WHY did we get 0/N download links?
+        run {
+            val eps = document.select("div.episode").size
+            val groups = document.select("div.episode > div.button-group, div.episode > div.btn-group").size
+            val anchors = document.select("a[href*=download1.php]").size
+            val fallbackGroups = document.select("div.episode > div").count { div ->
+                div.select("a[href]").any { it.attr("href").contains("download1.php", ignoreCase = true) }
+            }
+            WvLog.i("load", "download-link structure: div.episode=$eps buttonGroups=$groups fallbackGroups=$fallbackGroups downloadAnchors=$anchors -> parsed blocks=${blocks.size} links=${blocks.sumOf { it.links.size }}")
+            if (blocks.isEmpty()) {
+                if (anchors > 0) WvLog.e("load", "download anchors EXIST ($anchors) but parseEpisodeBlocks matched none -> selectors in parseEpisodeBlocks are outdated!")
+                else WvLog.e("load", "the details page contains NO download1.php anchors at all (page may be bot-walled or the post has no downloads)")
+            }
+        }
+
         // Details-page pre-solve: the post page just gave us the download1.php urls.
         // Take ANY ONE of them and fetch it once now - if the download host is
         // bot-walled, the CfBypass WebView opens right HERE (at load time), solves
         // the wall once, and loadLinks later reuses the fresh cookies for every
         // quality page instead of failing silently.
-        blocks.flatMap { it.links }.firstOrNull()?.let { firstLink ->
-            runCatching { cfGet(firstLink, referer = "$mainUrl/") }
+        val firstLink = blocks.flatMap { it.links }.firstOrNull()
+        if (firstLink != null) {
+            WvLog.i("load", "PRE-SOLVE: fetching the first download link NOW so the WebView opens here -> $firstLink")
+            runCatching {
+                val r = cfGet(firstLink, referer = "$mainUrl/")
+                WvLog.i("load", "pre-solve done -> code=${r.code}")
+            }.onFailure { WvLog.e("load", "pre-solve request failed: ${it.message}") }
+        } else {
+            WvLog.e("load", "NO download link available for pre-solve (no links parsed above)")
         }
 
         val isSeries = blocks.any { it.title != null }
@@ -537,7 +572,8 @@ class HindiAnimesZoneProvider : MainAPI() {
             .map { it.removePrefix("$mainUrl/") }
             .filter { it.startsWith("http") }
             .distinct()
-        if (urls.isEmpty()) return false
+        WvLog.i("loadLinks", "received data='${data.take(180)}' -> ${urls.size} download page(s): ${urls.joinToString(" | ")}")
+        if (urls.isEmpty()) WvLog.e("loadLinks", "NO download urls arrived -> nothing will be played (check the load() structure lines above)")
 
         // one parallel chain per quality page (a movie usually has 3-4)
         val results = coroutineScope {
@@ -545,7 +581,7 @@ class HindiAnimesZoneProvider : MainAPI() {
                 async {
                     runCatching { processDownloadPage(u, subtitleCallback, callback) }
                         .getOrElse {
-                            Log.e("HindiAnimesZone", "download page failed $u: ${it.message}")
+                            WvLog.e("loadLinks", "download page failed $u: ${it.message}")
                             false
                         }
                 }
@@ -561,8 +597,12 @@ class HindiAnimesZoneProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val doc = cfGet(pageUrl, referer = "$mainUrl/").document
+        val buttons = doc.select("a.server-btn[href]")
+        val labels = buttons.map { b -> b.attr("data-label").trim().ifBlank { b.text().trim() } }
+        WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s): ${labels.joinToString(", ").ifBlank { "NONE" }}")
+        if (buttons.isEmpty()) WvLog.e("downloadPage", "$pageUrl has NO a.server-btn elements (page still bot-walled, cookies useless, or markup changed)")
         var found = false
-        for (btn in doc.select("a.server-btn[href]")) {
+        for (btn in buttons) {
             val link = btn.attr("href").trim()
             if (link.isBlank()) continue
             val server = btn.attr("data-label").trim().ifBlank { btn.text().trim() }
@@ -589,6 +629,7 @@ class HindiAnimesZoneProvider : MainAPI() {
             emitted++
             callback(link)
         }
+        WvLog.i("server", "dispatch '$server' -> $url")
         when {
             server.contains("gdflix", true) || url.contains("gdflix", true) -> {
                 gdflix.getUrl(url, referer, subtitleCallback, counting)
@@ -608,12 +649,20 @@ class HindiAnimesZoneProvider : MainAPI() {
             }
 
             // MEGA and other non-streamable hosts are skipped silently
-            server.contains("mega", true) -> return false
+            server.contains("mega", true) -> {
+                WvLog.i("server", "'$server' skipped (mega / non-streamable host)")
+                return false
+            }
 
-            else -> return runCatching {
-                loadExtractor(url, referer, subtitleCallback, counting)
-            }.isSuccess
+            else -> {
+                val ok = runCatching { loadExtractor(url, referer, subtitleCallback, counting) }
+                    .onFailure { WvLog.e("server", "loadExtractor($url) failed: ${it.message}") }
+                    .isSuccess
+                WvLog.i("server", "generic loadExtractor '$server' -> emitted=$emitted ok=$ok")
+                return ok
+            }
         }
+        WvLog.i("server", "'$server' finished -> emitted=$emitted")
         return emitted > 0
     }
 }

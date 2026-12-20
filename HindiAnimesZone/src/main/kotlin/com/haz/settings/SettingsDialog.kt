@@ -158,34 +158,44 @@ class SettingsDialog(context: Context, private val siteName: String, private val
         }.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(14), dp(14), dp(14))
+            setPadding(dp(18), dp(16), dp(16), dp(16))
         }
         val labels = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        labels.addView(text("Auto WebView", 16f, Color.WHITE, true))
-        labels.addView(text("Opens automatically when a download page is bot-walled", 12f, subText))
+        labels.addView(text("Auto WebView", 17f, Color.WHITE, true))
+        labels.addView(text("Opens automatically when a download page is bot-walled", 12.5f, subText))
         card.addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        card.addView(toggle, LinearLayout.LayoutParams(dp(56), dp(32)))
-        root.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(18) })
+        card.addView(toggle, LinearLayout.LayoutParams(dp(60), dp(34)))
+        root.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(20) })
 
-        status = text("", 13f, subText)
+        status = text("", 13.5f, subText)
         root.addView(status, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14); marginStart = dp(4) })
         refreshStatus()
 
         root.addView(focusableRow(round(accent, 16), 16) { openWebViewManually() }.apply {
-            addView(centeredLabel("Open WebView", 15f, Color.WHITE))
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) })
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            addView(centeredLabel("Open WebView", 16.5f, Color.WHITE))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(16) })
 
         root.addView(focusableRow(round(Color.TRANSPARENT, 16, Color.parseColor("#3A3A3C")), 16) {
             CfStore.clear()
             refreshStatus()
             Toast.makeText(context, "Cookies cleared", Toast.LENGTH_SHORT).show()
         }.apply {
-            addView(centeredLabel("Clear cookies", 15f, accent))
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            addView(centeredLabel("Clear cookies", 16.5f, accent))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) })
+
+        root.addView(focusableRow(round(Color.TRANSPARENT, 16, Color.parseColor("#3A3A3C")), 16) {
+            WvLogDialog(context).show()
+        }.apply {
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            addView(centeredLabel("WebView log  (${WvLog.lineCount()})", 16.5f, Color.WHITE))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) })
 
         root.addView(focusableRow(round(Color.TRANSPARENT, 16), 16) { dismiss() }.apply {
-            addView(centeredLabel("Close", 15f, accent))
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            addView(centeredLabel("Close", 16.5f, accent))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) })
 
         setContentView(root)
         window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))

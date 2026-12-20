@@ -119,6 +119,7 @@ object CfStore {
         val map = cookieMap
         map[host] = cookies
         cookieMap = map
+        WvLog.i("CfStore", "cookies saved for '$host' -> [${WvLog.cookieNames(cookies)}]")
     }
 
     /** Records "cookies for this host were confirmed working as of now". */
@@ -144,7 +145,9 @@ object CfStore {
         }
         for (u in urls) {
             runCatching {
-                CookieManager.getInstance().getCookie(u)?.takeIf { it.isNotBlank() }?.let {
+                val c = CookieManager.getInstance().getCookie(u)
+                WvLog.i("CfStore", "harvest $u -> [${WvLog.cookieNames(c ?: "")}]")
+                c?.takeIf { it.isNotBlank() }?.let {
                     saveCookiesFor(u, it)
                     markSavedNow(u)
                 }
@@ -154,6 +157,7 @@ object CfStore {
     }
 
     fun clear() {
+        WvLog.i("CfStore", "all cookies cleared (user request)")
         cookieMap = mutableMapOf()
         savedAtMap = mutableMapOf()
         userAgent = ""
@@ -263,12 +267,21 @@ object CfBypass {
 
     fun isBlocked(r: NiceResponse): Boolean {
         val t = (r.text ?: "").lowercase()
-        return when (r.code) {
+        val blocked = when (r.code) {
             // hard block statuses: broad markers + empty bodies count
             403, 429, 503 -> t.isBlank() || hardMarkers.any { t.contains(it) }
             // challenge bodies can arrive with status 200 as well
             else -> strongMarkers.any { t.contains(it) }
         }
+        if (blocked) {
+            val why = when (r.code) {
+                403, 429, 503 -> if (t.isBlank()) "status ${r.code} + empty body"
+                else "status ${r.code} + marker '${hardMarkers.firstOrNull { t.contains(it) }}'"
+                else -> "marker '${strongMarkers.firstOrNull { t.contains(it) }}' on status ${r.code}"
+            }
+            WvLog.i("isBlocked", "BLOCKED: $why (body ${t.length} chars)")
+        }
+        return blocked
     }
 
     /**
@@ -285,10 +298,15 @@ object CfBypass {
         val t = (r.text ?: "").lowercase()
         if (t.isBlank()) return false
         // the "Bot Verification" (lsrecap) wall of hindianimeszone.com
-        if (t.contains("lsrecaptcha-form")) return true
+        if (t.contains("lsrecaptcha-form")) {
+            WvLog.i("isHardWall", "real wall: lsrecaptcha-form found")
+            return true
+        }
         // any challenge page title a fine content page can never have
         val title = Regex("<title[^>]*>([^<]{0,120})</title>").find(t)?.groupValues?.get(1)?.trim()
-        return !title.isNullOrBlank() && isChallengeTitle(title)
+        val hard = !title.isNullOrBlank() && isChallengeTitle(title)
+        if (hard) WvLog.i("isHardWall", "real wall: challenge title '$title'")
+        return hard
     }
 
     fun isChallengeTitle(title: String?): Boolean {
@@ -306,34 +324,58 @@ object CfBypass {
 
         // another parallel request already refreshed the cookies while we waited
         val nowCookies = CfStore.cookiesFor(url)
-        if (nowCookies.isNotBlank() && nowCookies != cookiesBefore) return@withLock true
+        if (nowCookies.isNotBlank() && nowCookies != cookiesBefore) {
+            WvLog.i("solveOnce", "$host -> another request already refreshed the cookies, reusing them (no WebView needed)")
+            return@withLock true
+        }
 
-        if (!CfStore.autoWebView) return@withLock false
+        if (!CfStore.autoWebView) {
+            WvLog.e("solveOnce", "$host -> Auto WebView switch is OFF in Settings -> WebView NOT opened")
+            return@withLock false
+        }
 
         // cookies were confirmed working very recently but the page still matches a
         // marker -> assume a false-positive marker match instead of nagging again.
         // A real wall page overrides this: expired cookies must reopen the WebView.
         val age = CfStore.cookieAgeMs(url)
-        if (!hardWall && age != null && age < FRESH_COOKIE_MS) return@withLock false
+        if (!hardWall && age != null && age < FRESH_COOKIE_MS) {
+            WvLog.e("solveOnce", "$host -> fresh cookies (${age / 60000}m old) + no real wall -> marker treated as false positive, WebView NOT opened")
+            return@withLock false
+        }
 
         val tried = autoTries[host] ?: 0
-        if (tried >= MAX_AUTO_TRIES_PER_HOST) return@withLock false
-        autoTries[host] = tried + 1
+        if (tried >= MAX_AUTO_TRIES_PER_HOST) {
+            WvLog.e("solveOnce", "$host -> auto-try budget exhausted ($tried/$MAX_AUTO_TRIES_PER_HOST) -> WebView NOT opened (use Settings > Open WebView)")
+            return@withLock false
+        }
 
-        val ok = showAndWait(url)
+        WvLog.i("solveOnce", "$host -> OPENING WebView automatically (attempt ${tried + 1}/$MAX_AUTO_TRIES_PER_HOST, hardWall=$hardWall)")
+        val ok = showAndWait(url, countAutoTry = true)
         if (ok) {
             // success resets the budget: a LATER cookie expiry can open the WebView again
             autoTries.remove(host)
         }
+        WvLog.i("solveOnce", "$host -> WebView finished, cookies solved=$ok")
         ok
     }
 
-    suspend fun showAndWait(url: String): Boolean = withContext(Dispatchers.Main) {
+    /**
+     * @param countAutoTry true when called from [solveOnce]: consumes one of the
+     *        per-host auto tries, but ONLY after the dialog is really shown -
+     *        a missing activity must never burn the budget.
+     */
+    suspend fun showAndWait(url: String, countAutoTry: Boolean = false): Boolean = withContext(Dispatchers.Main) {
         suspendCancellableCoroutine { cont ->
             val activity = CommonActivity.activity
             if (activity == null || activity.isFinishing) {
+                WvLog.e("showAndWait", "NO ACTIVITY (null=${activity == null}, finishing=${activity?.isFinishing}) -> WebView CANNOT be shown. This is the usual silent failure.")
                 cont.resume(false); return@suspendCancellableCoroutine
             }
+            if (countAutoTry) {
+                val h = CfStore.hostOf(url)
+                autoTries[h] = (autoTries[h] ?: 0) + 1
+            }
+            WvLog.i("showAndWait", "showing WebView dialog for ${CfStore.hostOf(url)}")
             var done = false
             val dialog = CfWebViewDialog(activity, url) { ok ->
                 if (!done) { done = true; cont.resume(ok) }
@@ -503,7 +545,10 @@ class CfWebViewDialog(
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?) = false
                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                    url?.let { urlText.text = it }
+                    url?.let {
+                        urlText.text = it
+                        WvLog.i("WebView", "page started: $it")
+                    }
                 }
                 override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                     url?.let { urlText.text = it }
@@ -511,6 +556,7 @@ class CfWebViewDialog(
                 override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                     if (request?.isForMainFrame == true) {
                         setChip("Load failed - check connection / Reload", warnColor)
+                        WvLog.e("WebView", "main frame load error: code=${error?.errorCode} ${error?.description ?: request?.url}")
                     }
                 }
             }
@@ -554,6 +600,7 @@ class CfWebViewDialog(
             // save whatever cookies exist for every relevant host, even on manual close
             runCatching { CfStore.harvestFromCookieManager(webView.url ?: startUrl) }
             if (CfStore.userAgent.isBlank()) CfStore.userAgent = webView.settings.userAgentString ?: ""
+            WvLog.i("WebView", "dialog dismissed (verified=$saved, finalUrl=${webView.url ?: startUrl})")
             onFinished(saved)
         }
         updateFooter()
@@ -567,6 +614,7 @@ class CfWebViewDialog(
         }
         shownAt = System.currentTimeMillis()
         webView.loadUrl(startUrl)
+        WvLog.i("WebView", "dialog open, loading $startUrl (tv=$isTv)")
         handler.postDelayed(poll, 1000)
         handler.postDelayed(autoClose, AUTO_CLOSE_MS)
         if (isTv) {
@@ -579,10 +627,12 @@ class CfWebViewDialog(
     // ─────────────────────────────────────────────────────────────────────
 
     /** Closes by itself once the challenge is passed and cookies are stored. */
+    private var lastPollState: String? = null
+
     private val poll = object : Runnable {
         override fun run() {
             if (saved || !isShowing) return
-            val cookies = CookieManager.getInstance().getCookie(webView.url ?: startUrl) ?: ""
+            val cookies = runCatching { CookieManager.getInstance().getCookie(webView.url ?: startUrl) }.getOrNull() ?: ""
             val challenge = CfBypass.isChallengeTitle(webView.title)
             val okPage = progressNow >= 100 && !challenge
             val stable = loadedSince > 0 && System.currentTimeMillis() - loadedSince > 2500
@@ -600,6 +650,12 @@ class CfWebViewDialog(
                 }
                 else -> setChip("Page loaded - checking cookies", okColor)
             }
+            // log only when the situation CHANGES, not every second
+            val state = "progress=$progressNow challenge=$challenge title='${webView.title}' cookies=[${WvLog.cookieNames(cookies)}]"
+            if (state != lastPollState) {
+                lastPollState = state
+                WvLog.i("WebView", "waiting: $state")
+            }
             handler.postDelayed(this, 1000)
         }
     }
@@ -616,6 +672,7 @@ class CfWebViewDialog(
     private fun save() {
         saved = true
         setChip("Verified - closing", okColor)
+        WvLog.i("WebView", "VERIFIED - challenge passed, harvesting cookies")
         CookieManager.getInstance().flush()
         CfStore.harvestFromCookieManager(webView.url ?: startUrl)
         CfStore.userAgent = webView.settings.userAgentString ?: ""

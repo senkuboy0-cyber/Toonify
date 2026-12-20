@@ -10,6 +10,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.haz.settings.WvLog
 import kotlinx.coroutines.delay
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -89,6 +90,7 @@ open class GdflixBase : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
+        WvLog.i("Extractor", "Gdflix: $url")
         try {
             val doc = app.get(url).document
             val fileName = doc.select("ul > li.list-group-item:contains(Name)").text()
@@ -179,6 +181,7 @@ open class GdflixBase : ExtractorApi() {
                 }
             }
         } catch (e: Exception) {
+            WvLog.e("Extractor", "Gdflix failed: ${e.message}")
             e.printStackTrace()
         }
     }
@@ -256,6 +259,7 @@ open class FilepressBase : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
+        WvLog.i("Extractor", "Filepress: $url")
         try {
             // 0) filebee-style 301 hop to the current deployment
             val deployed = resolveFinalUrl(url, referer = referer) ?: url
@@ -397,6 +401,7 @@ open class FilepressBase : ExtractorApi() {
                 }
             }
         } catch (e: Exception) {
+            WvLog.e("Extractor", "Filepress failed: ${e.message}")
             e.printStackTrace()
         }
     }
@@ -576,6 +581,7 @@ open class GDShareBase : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
+        WvLog.i("Extractor", "GDShare: $url")
         try {
             val pageHost = getBaseUrl(url)
             val quality = qualityFromReferer(referer)
@@ -682,6 +688,7 @@ open class GDShareBase : ExtractorApi() {
                 }
             }
         } catch (e: Exception) {
+            WvLog.e("Extractor", "GDShare failed: ${e.message}")
             e.printStackTrace()
         }
     }
@@ -782,6 +789,7 @@ open class PixelDrainBase : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
+        WvLog.i("Extractor", "PixelDrain: $url")
         try {
             val id = url.trimEnd('/').substringAfterLast('/')
             if (id.isBlank()) return
@@ -793,6 +801,7 @@ open class PixelDrainBase : ExtractorApi() {
                 }
             )
         } catch (e: Exception) {
+            WvLog.e("Extractor", "PixelDrain failed: ${e.message}")
             e.printStackTrace()
         }
     }
