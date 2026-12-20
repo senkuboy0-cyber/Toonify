@@ -38,7 +38,6 @@ jobs:
           ./gradlew MyAnimes:make
           ./gradlew Otanox:make
           ./gradlew Hianime:make
-          ./gradlew HindiAnimesZone:make
           ./gradlew Anikoto:make
           ./gradlew AniKage:make
           ./gradlew AniLight:make
@@ -51,7 +50,6 @@ jobs:
           cp MyAnimes/build/*.cs3 build_output/ || true
           cp Otanox/build/*.cs3 build_output/ || true
           cp Hianime/build/*.cs3 build_output/ || true
-          cp HindiAnimesZone/build/*.cs3 build_output/ || true
           cp Anikoto/build/*.cs3 build_output/ || true
           cp AniKage/build/*.cs3 build_output/ || true
           cp AniLight/build/*.cs3 build_output/ || true
