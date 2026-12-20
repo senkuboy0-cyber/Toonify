@@ -6,11 +6,9 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.nicehttp.NiceResponse
 import com.haz.settings.CfBypass
+import com.haz.settings.CfSilentFetch
 import com.haz.settings.CfStore
 import com.haz.settings.WvLog
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.URLEncoder
@@ -32,13 +30,13 @@ import java.util.concurrent.ConcurrentHashMap
  *             with a.download-480p/720p/1080p links to
  *             https://002.hindianimeszone.com/download1.php?code=<code>&q=<quality>
  * Download:   download1.php pages (https://002.hindianimeszone.com/download1.php?...)
- *             are the ONLY Cloudflare-walled pages of this site. Wherever one of
- *             those download urls is used - load OR loadLinks, wherever the code
- *             works with it - the CfBypass WebView opens for it, solves the
- *             "Bot Verification" wall once per host and auto-reopens whenever the
- *             saved cookies stop working. Mainpage, search and load pages NEVER
- *             open the WebView; they just retry with refreshed cookies if another
- *             request refreshed them in the meantime.
+ *             are the ONLY Cloudflare-walled pages of this site.
+ *             loadLinks is the ONLY place where the WebView may ever open, and
+ *             only for a REALLY bot-walled download page: stale cookies -> one
+ *             visible solve (auto-pass, auto-close); fresh cookies that okhttp
+ *             cannot use -> an INVISIBLE offscreen WebView fetch (CfSilentFetch).
+ *             Mainpage, search and load NEVER open the WebView - and neither does
+ *             anything else.
  *             The page lists a.server-btn links (GDFlix, MEGA, GDShare, FilePress, PixelDrain)
  *             which are resolved by the extractors in Extractor.kt.
  *
@@ -62,9 +60,6 @@ class HindiAnimesZoneProvider : MainAPI() {
     )
 
     companion object {
-        private const val USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-
         private const val TMDB_API = "https://api.themoviedb.org/3"
         private const val TMDB_KEY = "1865f43a0549ca50d341dd9ab8b29f49"
         private const val TMDB_IMG = "https://image.tmdb.org/t/p/original"
@@ -86,10 +81,11 @@ class HindiAnimesZoneProvider : MainAPI() {
     // Cloudflare / Bot-Verification handling
     // =========================================================================
 
-    /** Headers with the WebView cookies saved for the url's host (main site or download host). */
+    /** Headers with the WebView cookies saved for the url's host (main site or download host).
+     *  The User-Agent is the SAME one the WebView uses (clearance cookies are UA-bound). */
     private fun headersFor(url: String, referer: String? = null): Map<String, String> {
         val h = mutableMapOf(
-            "User-Agent" to CfStore.userAgent.ifBlank { USER_AGENT },
+            "User-Agent" to CfStore.userAgent.ifBlank { CfStore.DEFAULT_UA },
             "Referer" to (referer ?: "$mainUrl/")
         )
         val c = CfStore.cookiesFor(url)
@@ -97,21 +93,12 @@ class HindiAnimesZoneProvider : MainAPI() {
         return h
     }
 
-    /** download1.php pages on the numbered subhosts are the only Cloudflare-walled pages. */
-    private fun isDownloadUrl(url: String): Boolean {
-        if (url.contains("download1.php", ignoreCase = true)) return true
-        val host = CfStore.hostOf(url)
-        return host != "hindianimeszone.com" && host.endsWith(".hindianimeszone.com")
-    }
-
     /**
-     * GET with the saved cookies.
-     *
-     * Only download urls (002.hindianimeszone.com/download1.php...) may open the
-     * WebView on a block - and they do so wherever they are used (load OR loadLinks).
-     * Every other url (mainpage, search, post pages) NEVER opens the WebView: on a
-     * block it only retries once when a parallel request has refreshed the cookies
-     * in the meantime.
+     * GET with the saved cookies. NEVER opens the WebView - not on the mainpage,
+     * not on search, not on load, and not on download pages either. On a block it
+     * retries ONCE when a parallel request refreshed the cookies meanwhile;
+     * everything else (deciding whether a wall must be solved) lives in
+     * [processDownloadPage], the ONLY place a WebView may ever open.
      */
     private suspend fun cfGet(url: String, referer: String? = null): NiceResponse {
         val sentCookies = CfStore.cookiesFor(url)
@@ -119,30 +106,19 @@ class HindiAnimesZoneProvider : MainAPI() {
         val r = app.get(url, headers = headersFor(url, referer), timeout = 60)
         if (!CfBypass.isBlocked(r)) return r
 
-        val solved = if (isDownloadUrl(url)) {
-            WvLog.i("cfGet", "$url is a DOWNLOAD url -> WebView is ALLOWED here")
-            CfBypass.solveOnce(url, sentCookies, hardWall = CfBypass.isHardWall(r))
-        } else {
-            val now = CfStore.cookiesFor(url)
-            WvLog.e("cfGet", "$url is NOT a download url -> WebView NEVER opens here; only retrying if cookies were refreshed by another request meanwhile")
-            now.isNotBlank() && now != sentCookies
-        }
-        return if (solved) {
+        WvLog.e("cfGet", "BLOCKED (code=${r.code}) -> the WebView NEVER opens from cfGet; one retry if cookies changed meanwhile")
+        val now = CfStore.cookiesFor(url)
+        if (now.isNotBlank() && now != sentCookies) {
             val r2 = app.get(url, headers = headersFor(url, referer), timeout = 60)
             if (CfBypass.isBlocked(r2)) {
-                // the fresh cookies do NOT unblock this host: remember it, so the next
-                // block can never be waved away as a "false positive with fresh cookies"
-                CfBypass.markCookiesFailed(url)
-                WvLog.e("cfGet", "RETRY $url after solve -> code=${r2.code} STILL BLOCKED")
-                r2
+                WvLog.e("cfGet", "RETRY $url with refreshed cookies -> code=${r2.code} STILL BLOCKED")
             } else {
-                WvLog.i("cfGet", "RETRY $url after solve -> code=${r2.code} OK")
-                r2
+                WvLog.i("cfGet", "RETRY $url with refreshed cookies -> code=${r2.code} OK")
             }
-        } else {
-            WvLog.e("cfGet", "solve failed for $url -> returning the BLOCKED page (code=${r.code})")
-            r
+            return r2
         }
+        WvLog.e("cfGet", "no refreshed cookies -> returning the BLOCKED page (code=${r.code})")
+        return r
     }
 
     // =========================================================================
@@ -490,25 +466,10 @@ class HindiAnimesZoneProvider : MainAPI() {
             }
         }
 
-        // Details-page pre-solve: the post page just gave us the download1.php urls.
-        // Take ANY ONE of them and fetch it once now - if the download host is
-        // bot-walled, the CfBypass WebView opens right HERE (at load time), solves
-        // the wall once, and loadLinks later reuses the fresh cookies for every
-        // quality page instead of failing silently.
-        val firstLink = blocks.flatMap { it.links }.firstOrNull()
-        if (firstLink != null) {
-            if (CfStore.capturedPageFor(firstLink) != null) {
-                WvLog.i("load", "PRE-SOLVE skipped - a verified page capture already exists for this download url")
-            } else {
-                WvLog.i("load", "PRE-SOLVE: fetching the first download link NOW so the WebView opens here -> $firstLink")
-                runCatching {
-                    val r = cfGet(firstLink, referer = "$mainUrl/")
-                    WvLog.i("load", "pre-solve done -> code=${r.code}")
-                }.onFailure { WvLog.e("load", "pre-solve request failed: ${it.message}") }
-            }
-        } else {
-            WvLog.e("load", "NO download link available for pre-solve (no links parsed above)")
-        }
+        // NOTE: the old "PRE-SOLVE" (fetching a download page here so the WebView
+        // opened at load time) is GONE on purpose. The WebView now opens ONLY
+        // inside loadLinks, and only when a download page is REALLY bot-walled.
+        WvLog.i("load", "${blocks.sumOf { it.links.size }} download link(s) parsed - the WebView (if ever needed) opens ONLY later in loadLinks")
 
         val isSeries = blocks.any { it.title != null }
 
@@ -571,8 +532,10 @@ class HindiAnimesZoneProvider : MainAPI() {
 
     /**
      * data = download1.php urls (one per quality) joined with newlines.
-     * Each page is bot-walled; the WebView opens automatically on the first one
-     * (parallel page fetches wait on the same mutex and reuse its cookies).
+     * Pages are processed ONE AFTER ANOTHER (not in parallel): the first page may
+     * trigger the single WebView solve, later pages reuse its cookies and captures.
+     * Parallel chains each hitting the wall was one reason the WebView seemed to
+     * open "in a loop".
      * Each page lists a.server-btn download servers dispatched to the extractors.
      */
     override suspend fun loadLinks(
@@ -588,39 +551,142 @@ class HindiAnimesZoneProvider : MainAPI() {
         WvLog.i("loadLinks", "received data='${data.take(180)}' -> ${urls.size} download page(s): ${urls.joinToString(" | ")}")
         if (urls.isEmpty()) WvLog.e("loadLinks", "NO download urls arrived -> nothing will be played (check the load() structure lines above)")
 
-        // one parallel chain per quality page (a movie usually has 3-4)
-        val results = coroutineScope {
-            urls.map { u ->
-                async {
-                    runCatching { processDownloadPage(u, subtitleCallback, callback) }
-                        .getOrElse {
-                            WvLog.e("loadLinks", "download page failed $u: ${it.message}")
-                            false
-                        }
+        var any = false
+        for (u in urls) {
+            val ok = runCatching { processDownloadPage(u, subtitleCallback, callback) }
+                .getOrElse {
+                    WvLog.e("loadLinks", "download page failed $u: ${it.message}")
+                    false
                 }
-            }.awaitAll()
+            if (ok) WvLog.i("loadLinks", "download page $u -> links dispatched to extractors")
+            any = any || ok
         }
-        return results.any { it }
+        return any
     }
 
-    /** Fetches one download page and dispatches every server button on it. */
+    /**
+     * Fetches one download page and dispatches every server button on it.
+     *
+     * Order (cheapest first, visible WebView LAST):
+     *  1. html captured by an earlier WebView verify of THIS url -> parse it.
+     *  2. plain request with the saved cookies -> parse when it is not blocked
+     *     and really contains a.server-btn. A fine page WITHOUT buttons is a
+     *     markup problem, NOT a wall -> NO WebView for it (that nagging was the
+     *     "WebView opens even when Cloudflare is not blocking" bug).
+     *  3. the page IS walled:
+     *     a. cookies stale/missing -> ONE visible WebView solve (auto-pass,
+     *        auto-close), then parse the captured page or retry the request
+     *     b. otherwise / still blocked -> SILENT offscreen WebView fetch
+     *        (CfSilentFetch) - passes the wall invisibly, returns the html
+     *     c. last resort -> a visible WebView solve again (budget-limited)
+     */
     private suspend fun processDownloadPage(
         pageUrl: String,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // a page the WebView really verified is parsed from the captured html -
-        // one request less, and it works even when okhttp + cookies still get blocked
+        // 1) a page the WebView really verified earlier is parsed from the capture
         val captured = CfStore.capturedPageFor(pageUrl)
-        val doc = if (captured != null) {
-            Jsoup.parse(captured, pageUrl)
-        } else {
-            cfGet(pageUrl, referer = "$mainUrl/").document
+        if (captured != null) {
+            val buttons = Jsoup.parse(captured, pageUrl).select("a.server-btn[href]")
+            if (buttons.isNotEmpty()) {
+                WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM CAPTURE")
+                return dispatchButtons(buttons, pageUrl, subtitleCallback, callback)
+            }
+            WvLog.i("downloadPage", "capture for $pageUrl has no server-btn -> falling back to a live fetch")
         }
-        val buttons = doc.select("a.server-btn[href]")
-        val labels = buttons.map { b -> b.attr("data-label").trim().ifBlank { b.text().trim() } }
-        WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s): ${labels.joinToString(", ").ifBlank { "NONE" }}")
-        if (buttons.isEmpty()) WvLog.e("downloadPage", "$pageUrl has NO a.server-btn elements (page still bot-walled, cookies useless, or markup changed)")
+
+        // 2) plain request with the saved cookies (cfGet never opens a WebView)
+        val r = runCatching { cfGet(pageUrl, referer = "$mainUrl/") }.getOrNull()
+        if (r != null && !CfBypass.isBlocked(r)) {
+            val buttons = r.document.select("a.server-btn[href]")
+            if (buttons.isNotEmpty()) {
+                WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM HTTP (code=${r.code})")
+                return dispatchButtons(buttons, pageUrl, subtitleCallback, callback)
+            }
+            // fine page but no buttons: markup changed or the post has no links.
+            // Opening any WebView would NOT help - so none is opened.
+            WvLog.e("downloadPage", "$pageUrl is NOT blocked but has NO a.server-btn -> markup changed or the post has no downloads; NO WebView opened")
+            return false
+        }
+
+        // 3) the page really is walled -> the WebView engine is needed
+        if (!CfStore.autoWebView) {
+            WvLog.e("downloadPage", "$pageUrl is blocked but the Auto WebView switch is OFF in Settings -> giving up")
+            return false
+        }
+        val age = CfStore.cookieAgeMs(pageUrl)
+        val cookiesStale = age == null || age >= CfBypass.FRESH_COOKIE_MS
+
+        if (cookiesStale) {
+            // 3a) ONE proper, visible solve: the dialog auto-passes the wall and
+            // auto-closes, saving cookies AND the page html capture.
+            WvLog.i("downloadPage", "$pageUrl is walled, cookies ${age?.let { "${it / 60000}m old" } ?: "missing"} -> ONE visible WebView solve (this is the only place it can open)")
+            val solved = CfBypass.solveOnce(pageUrl, CfStore.cookiesFor(pageUrl), hardWall = r?.let { CfBypass.isHardWall(it) } ?: false)
+            if (solved) {
+                val c = CfStore.capturedPageFor(pageUrl)
+                if (c != null) {
+                    val buttons = Jsoup.parse(c, pageUrl).select("a.server-btn[href]")
+                    if (buttons.isNotEmpty()) {
+                        WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM CAPTURE (after solve)")
+                        return dispatchButtons(buttons, pageUrl, subtitleCallback, callback)
+                    }
+                }
+                val r2 = runCatching { cfGet(pageUrl, referer = "$mainUrl/") }.getOrNull()
+                if (r2 != null && !CfBypass.isBlocked(r2)) {
+                    val buttons = r2.document.select("a.server-btn[href]")
+                    if (buttons.isNotEmpty()) {
+                        WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM HTTP after solve")
+                        return dispatchButtons(buttons, pageUrl, subtitleCallback, callback)
+                    }
+                }
+                WvLog.e("downloadPage", "solve succeeded but okhttp still cannot read the page -> trying the silent fetch")
+            } else {
+                WvLog.e("downloadPage", "visible solve declined or failed -> trying the silent fetch")
+            }
+        } else {
+            WvLog.i("downloadPage", "$pageUrl is walled but cookies are fresh (${age!! / 60000}m) -> going straight to the SILENT fetch (no visible dialog)")
+        }
+
+        // 3b) SILENT offscreen WebView fetch: no dialog, passes the wall inside
+        // the WebView engine and returns the finished page html.
+        val html = CfSilentFetch.fetchHtml(pageUrl)
+        if (html != null) {
+            CfStore.saveCapturedPage(pageUrl, html)
+            val buttons = Jsoup.parse(html, pageUrl).select("a.server-btn[href]")
+            if (buttons.isNotEmpty()) {
+                WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM SILENT FETCH")
+                return dispatchButtons(buttons, pageUrl, subtitleCallback, callback)
+            }
+        }
+
+        // 3c) last resort: a visible solve even though the cookies were fresh
+        if (!cookiesStale) {
+            WvLog.i("downloadPage", "$pageUrl still walled after the silent fetch -> last-resort visible WebView")
+            val solved = CfBypass.showAndWait(pageUrl, countAutoTry = true)
+            if (solved) {
+                val c = CfStore.capturedPageFor(pageUrl)
+                if (c != null) {
+                    val buttons = Jsoup.parse(c, pageUrl).select("a.server-btn[href]")
+                    if (buttons.isNotEmpty()) {
+                        WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM CAPTURE (last resort)")
+                        return dispatchButtons(buttons, pageUrl, subtitleCallback, callback)
+                    }
+                }
+            }
+        }
+
+        WvLog.e("downloadPage", "giving up on $pageUrl - no server buttons could be obtained")
+        return false
+    }
+
+    /** Sends every a.server-btn of a download page to its matching extractor. */
+    private suspend fun dispatchButtons(
+        buttons: org.jsoup.select.Elements,
+        pageUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
         var found = false
         for (btn in buttons) {
             val link = btn.attr("href").trim()

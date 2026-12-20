@@ -72,6 +72,13 @@ import kotlin.coroutines.resume
  */
 object CfStore {
     private const val P = "haz"
+
+    /** The ONE User-Agent this extension uses everywhere - okhttp AND WebView.
+     *  Clearance cookies (cf_clearance and friends) are bound to the User-Agent,
+     *  so the WebView and every app.get() request MUST send the exact same one. */
+    const val DEFAULT_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
     private val gson = Gson()
     private val mapType = object : TypeToken<MutableMap<String, String>>() {}.type
     private val timeType = object : TypeToken<MutableMap<String, Long>>() {}.type
@@ -232,39 +239,43 @@ object CfBypass {
     private const val MAX_AUTO_TRIES_PER_HOST = 3
 
     /** Within this window a fresh "blocked" answer is treated as a false positive, not a real wall. */
-    private const val FRESH_COOKIE_MS = 10 * 60_000L
+    const val FRESH_COOKIE_MS = 10 * 60_000L
 
     // ─────────────────────────────────────────────────────────────────────
-    // STRONG markers: unambiguous challenge / bot-wall fingerprints.
-    // Trusted on ANY status code, because some bot walls answer 200 with a
-    // challenge body. Only page copy or DOM structures a real content page
-    // never contains are listed here.
+    // WALL COPY: phrases only a challenge / bot-wall page shows. Trusted ONLY
+    // on a SMALL body (real walls are a few KB) and only inside the status
+    // rules of [isBlocked].
+    //
+    // NEVER put "challenge-platform" / "cdn-cgi/challenge-platform" /
+    // "challenges.cloudflare.com" / bare "lsrecap" in here: Cloudflare injects
+    // its challenge-platform script tag into EVERY normal page of this site and
+    // the theme loads its lsrecap helper sitewide. Matching those made isBlocked
+    // declare fine content pages (mainpage, search, post pages) blocked, which
+    // opened the WebView everywhere and in a loop. Wall-only technical
+    // fingerprints live in [strongAlways] instead.
     // ─────────────────────────────────────────────────────────────────────
-    private val strongMarkers = listOf(
+    private val smallWallCopy = listOf(
         // Cloudflare challenge pages ("Just a moment...", managed challenge, JS drip)
         "just a moment", "attention required", "checking your browser",
         "checking if the site connection is secure", "please stand by, while",
         "we are checking your browser", "one more step",
         "enable javascript and cookies to continue", "please enable javascript and cookies",
         "turn javascript on and reload", "javascript is required",
-        "cf-chl", "cf_chl", "__cf_chl", "challenge-platform", "cdn-cgi/challenge-platform",
-        "challenges.cloudflare.com", "cf-browser-verification", "cf-please-wait",
-        "cf-turnstile", "cf-captcha",
+        "cf-please-wait", "cf-turnstile", "cf-captcha",
         // Cloudflare copy on block pages
         "cloudflare ray id", "performance & security by cloudflare", "protected by cloudflare",
         "ddos protection by cloudflare", "sorry, you have been blocked", "you are unable to access",
         "error 1020", "error 1015",
         // human verification copy. "Verify You're Human" is the EXACT title of this
         // site's download-page gate - the apostrophe variants matter here.
-        "verify you", "verify you are human", "verify you're human", "verify you\u2019re human",
+        "verify you are human", "verify you're human", "verify you\u2019re human",
         "you're human", "you\u2019re human", "verifying you are human", "confirm you are human",
         "proving you are human", "are you a robot", "verifying that you are not a robot",
-        "human verification", "verification required", "robot check",
+        "human verification", "robot check",
         "press & hold", "press and hold", "slide to verify",
         // the site's own WordPress bot wall (invisible reCAPTCHA, "lsrecap" theme helper)
-        "bot verification", "bot check", "browser verification", "security check",
-        "haz_browser_proof",
-        "please wait while we verify", "we are verifying", "lsrecap",
+        "bot verification", "haz_browser_proof",
+        "please wait while we verify", "we are verifying",
         // Google-style blocks
         "unusual traffic",
         // other anti-bot vendors / CDNs
@@ -289,17 +300,20 @@ object CfBypass {
         "challenge", "verify", "cf-", "protected by"
     )
 
-    private val hardMarkers = strongMarkers + broadOnlyMarkers
-
-    // markers so technical that even a big real content page can never contain them
+    // ─────────────────────────────────────────────────────────────────────
+    // TECHNICAL fingerprints that ONLY a challenge / bot-wall page contains.
+    // Decisive on ANY status code and ANY body size. A real content page of
+    // this site can never carry one of these.
+    // ─────────────────────────────────────────────────────────────────────
     private val strongAlways = listOf(
-        "cf_chl", "__cf_chl", "cf-chl", "cf-browser-verification", "lsrecaptcha-form"
+        "cf_chl", "__cf_chl", "cf-chl", "cf-browser-verification",
+        "lsrecaptcha-form",                // the site's own lsrecap bot-wall form
+        "challenge-platform/orchestrate"   // CF's challenge orchestration script - walls only
     )
 
-    /** Real wall pages are small (a few KB). Cloudflare injects its
-     *  "challenge-platform" script into EVERY real page of this site, so a marker
-     *  inside a big body is a real content page - only small bodies count. */
-    private const val STRONG_MAX_BODY = 100_000
+    /** Real wall pages are small (a few KB); [smallWallCopy] is trusted only
+     *  below this size. A bigger body is a real content page. */
+    private const val SMALL_WALL_BODY = 25_000
 
     /** Page COPY that only a challenge / verification page shows (lowercase).
      *  The WebView poll matches this against document.body.innerText because some
@@ -325,23 +339,30 @@ object CfBypass {
 
     fun isBlocked(r: NiceResponse): Boolean {
         val t = (r.text ?: "").lowercase()
+        // a challenge <title> is decisive on ANY status: "Just a Moment...",
+        // "Bot Verification", "Verify You're Human" - a real content page never
+        // carries one of these titles.
+        val title = Regex("<title[^>]*>([^<]{0,120})</title>").find(t)?.groupValues?.get(1)?.trim()
+        val chalTitle = !title.isNullOrBlank() && isChallengeTitle(title)
+        val tech = strongAlways.firstOrNull { t.contains(it) }
+
         val blocked = when (r.code) {
-            // hard block statuses: broad markers + empty bodies count
-            403, 429, 503 -> t.isBlank() || hardMarkers.any { t.contains(it) }
-            // challenge bodies can arrive with status 200 as well. Cloudflare also
-            // injects its "challenge-platform" script into every real page of this
-            // site, so a bare marker inside a big body is a false positive - real
-            // walls are small pages, hence the body-size rule below.
-            else -> strongAlways.any { t.contains(it) } ||
-                (t.length < STRONG_MAX_BODY && strongMarkers.any { t.contains(it) })
+            // hard block statuses: broad words + empty bodies count as well
+            403, 429, 503 -> t.isBlank() || chalTitle || tech != null ||
+                broadOnlyMarkers.any { t.contains(it) }
+            // normal 200 answers: ONLY decisive evidence. A "cloudflare" word or
+            // a challenge-platform script tag inside a real page is NOT a block.
+            else -> chalTitle || tech != null ||
+                (t.length < SMALL_WALL_BODY && smallWallCopy.any { t.contains(it) })
         }
         if (blocked) {
-            val why = when (r.code) {
-                403, 429, 503 -> if (t.isBlank()) "status ${r.code} + empty body"
-                else "status ${r.code} + marker '${hardMarkers.firstOrNull { t.contains(it) }}'"
-                else -> "marker '${strongAlways.firstOrNull { t.contains(it) } ?: strongMarkers.firstOrNull { t.contains(it) }}' on status ${r.code}"
+            val why = when {
+                chalTitle -> "challenge title '$title'"
+                tech != null -> "wall fingerprint '$tech'"
+                t.isBlank() -> "status ${r.code} + empty body"
+                else -> "wall copy '${smallWallCopy.firstOrNull { t.contains(it) }}' on status ${r.code}"
             }
-            WvLog.i("isBlocked", "BLOCKED: $why (body ${t.length} chars)")
+            WvLog.i("isBlocked", "BLOCKED: $why (status=${r.code}, body ${t.length} chars)")
         }
         return blocked
     }
@@ -357,11 +378,18 @@ object CfBypass {
      * expired or useless, so the WebView must open again.
      */
     fun isHardWall(r: NiceResponse): Boolean {
+        // hard statuses are always a real wall
+        if (r.code == 403 || r.code == 429 || r.code == 503) return true
         val t = (r.text ?: "").lowercase()
         if (t.isBlank()) return false
         // the "Bot Verification" (lsrecap) wall of hindianimeszone.com
         if (t.contains("lsrecaptcha-form")) {
             WvLog.i("isHardWall", "real wall: lsrecaptcha-form found")
+            return true
+        }
+        // technical wall fingerprints a fine content page can never carry
+        strongAlways.firstOrNull { t.contains(it) }?.let {
+            WvLog.i("isHardWall", "real wall: fingerprint '$it'")
             return true
         }
         // any challenge page title a fine content page can never have
@@ -416,12 +444,13 @@ object CfBypass {
         }
 
         // cookies were confirmed working very recently but the page still matches a
-        // marker -> assume a false-positive marker match instead of nagging again.
-        // A real wall page overrides this: expired cookies must reopen the WebView.
+        // marker -> treat it as a false-positive marker match and tell the caller
+        // to RETRY with those cookies instead of failing. A real wall page
+        // overrides this and still opens the WebView.
         val age = CfStore.cookieAgeMs(url)
         if (!hardWall && !cookiesKnownBad(url) && age != null && age < FRESH_COOKIE_MS) {
-            WvLog.e("solveOnce", "$host -> fresh cookies (${age / 60000}m old) + no real wall -> marker treated as false positive, WebView NOT opened")
-            return@withLock false
+            WvLog.i("solveOnce", "$host -> cookies fresh (${age / 60000}m old) + no real wall -> false-positive marker, caller retries (no WebView)")
+            return@withLock true
         }
 
         val tried = autoTries[host] ?: 0
@@ -464,6 +493,104 @@ object CfBypass {
             }
             cont.invokeOnCancellation { activity.runOnUiThread { runCatching { dialog.dismiss() } } }
             dialog.show()
+        }
+    }
+}
+
+/**
+ * INVISIBLE offscreen WebView fetch: loads a url without any UI, waits for a bot
+ * wall to pass by itself, then returns the finished page html (and harvests the
+ * cookies it set).
+ *
+ * Used for download pages whose cookies okhttp cannot use: the wall is passed
+ * INSIDE the WebView engine and the page is parsed from the captured html - all
+ * without a visible dialog. The visible [CfWebViewDialog] stays reserved for
+ * walls that cannot be passed silently (and for the manual Settings button).
+ */
+object CfSilentFetch {
+    private const val TIMEOUT_MS = 45_000L   // never hang longer than this
+    private const val SETTLE_MS = 2_500L     // wait after onPageFinished before grabbing
+    private const val POLL_MS = 900L
+
+    /** @return the page html, or null when the page never settled in time */
+    suspend fun fetchHtml(url: String): String? = withContext(Dispatchers.Main) {
+        runCatching {
+            val activity = CommonActivity.activity ?: return@withContext null
+            suspendCancellableCoroutine<String?> { cont ->
+                val handler = Handler(Looper.getMainLooper())
+                var done = false
+                var loadedAt = 0L
+
+                val wv = WebView(activity).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    // SAME User-Agent as every okhttp request (clearance cookies are UA-bound)
+                    settings.userAgentString = CfStore.userAgent.ifBlank { CfStore.DEFAULT_UA }
+                }
+
+                fun finish(html: String?) {
+                    if (done) return
+                    done = true
+                    handler.removeCallbacksAndMessages(null)
+                    runCatching { wv.stopLoading(); wv.destroy() }
+                    if (cont.isActive) cont.resume(html)
+                }
+
+                fun grabHtml() {
+                    runCatching {
+                        wv.evaluateJavascript(
+                            "(document.documentElement?document.documentElement.outerHTML:'')"
+                        ) { raw ->
+                            val html = runCatching { Gson().fromJson(raw ?: "\"\"", String::class.java) }
+                                .getOrNull().orEmpty()
+                            finish(html.ifBlank { null })
+                        }
+                    }.onFailure { finish(null) }
+                }
+
+                fun check() {
+                    if (done) return
+                    val settled = loadedAt > 0 && System.currentTimeMillis() - loadedAt > SETTLE_MS
+                    if (!settled) { handler.postDelayed(::check, POLL_MS); return }
+                    // is the page still a gate? (title + visible copy)
+                    runCatching {
+                        wv.evaluateJavascript(
+                            "(function(){try{return document.title+' || '+(document.body?document.body.innerText:'')}catch(e){return ''}})()"
+                        ) { raw ->
+                            val s = runCatching { Gson().fromJson(raw ?: "\"\"", String::class.java) }
+                                .getOrNull().orEmpty().lowercase()
+                            val title = s.substringBefore(" || ").trim()
+                            val body = s.substringAfter(" || ")
+                            val gate = (title.isNotBlank() && CfBypass.isChallengeTitle(title)) ||
+                                CfBypass.gateCopyMarkers.any { body.contains(it) }
+                            if (gate) handler.postDelayed(::check, POLL_MS) else grabHtml()
+                        }
+                    }.onFailure { grabHtml() }
+                }
+
+                wv.webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, u: String?) {
+                        loadedAt = System.currentTimeMillis()
+                    }
+                }
+                WvLog.i("CfSilentFetch", "silent fetch starting for $url")
+                wv.loadUrl(url)
+                handler.postDelayed(::check, POLL_MS)
+                handler.postDelayed({ finish(null) }, TIMEOUT_MS)
+                cont.invokeOnCancellation { finish(null) }
+            }
+        }.getOrNull()?.also { html ->
+            // the wall may have set fresh cookies inside the shared CookieManager
+            runCatching {
+                CookieManager.getInstance().flush()
+                CfStore.harvestFromCookieManager(url)
+                if (CfStore.userAgent.isBlank()) CfStore.userAgent = CfStore.DEFAULT_UA
+            }
+            WvLog.i("CfSilentFetch", "silent fetch OK for $url -> ${html.length} chars, server-btn=${if (html.contains("server-btn")) "YES" else "no"}")
+        } ?: run {
+            WvLog.e("CfSilentFetch", "silent fetch FAILED for $url (no activity / timeout / empty page)")
+            null
         }
     }
 }
@@ -612,9 +739,11 @@ class CfWebViewDialog(
             settings.loadsImagesAutomatically = true
             settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             settings.mediaPlaybackRequiresUserGesture = false
-            // Use the WebView's own UA without the "wv" marker, and save it with the cookies
-            settings.userAgentString = settings.userAgentString
-                .replace("; wv)", ")").replace(" Version/4.0", "")
+            // The WebView User-Agent MUST be byte-identical to the one okhttp sends
+            // (headersFor -> CfStore.userAgent / CfStore.DEFAULT_UA): clearance
+            // cookies are bound to the User-Agent. A mismatch made every harvested
+            // cookie useless and kept the download pages blocked forever.
+            settings.userAgentString = CfStore.userAgent.ifBlank { CfStore.DEFAULT_UA }
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     progressNow = newProgress
