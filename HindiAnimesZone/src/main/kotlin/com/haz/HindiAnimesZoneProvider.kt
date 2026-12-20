@@ -11,6 +11,7 @@ import com.haz.settings.WvLog
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -128,8 +129,16 @@ class HindiAnimesZoneProvider : MainAPI() {
         }
         return if (solved) {
             val r2 = app.get(url, headers = headersFor(url, referer), timeout = 60)
-            WvLog.i("cfGet", "RETRY $url after solve -> code=${r2.code}${if (CfBypass.isBlocked(r2)) " STILL BLOCKED" else " OK"}")
-            r2
+            if (CfBypass.isBlocked(r2)) {
+                // the fresh cookies do NOT unblock this host: remember it, so the next
+                // block can never be waved away as a "false positive with fresh cookies"
+                CfBypass.markCookiesFailed(url)
+                WvLog.e("cfGet", "RETRY $url after solve -> code=${r2.code} STILL BLOCKED")
+                r2
+            } else {
+                WvLog.i("cfGet", "RETRY $url after solve -> code=${r2.code} OK")
+                r2
+            }
         } else {
             WvLog.e("cfGet", "solve failed for $url -> returning the BLOCKED page (code=${r.code})")
             r
@@ -488,11 +497,15 @@ class HindiAnimesZoneProvider : MainAPI() {
         // quality page instead of failing silently.
         val firstLink = blocks.flatMap { it.links }.firstOrNull()
         if (firstLink != null) {
-            WvLog.i("load", "PRE-SOLVE: fetching the first download link NOW so the WebView opens here -> $firstLink")
-            runCatching {
-                val r = cfGet(firstLink, referer = "$mainUrl/")
-                WvLog.i("load", "pre-solve done -> code=${r.code}")
-            }.onFailure { WvLog.e("load", "pre-solve request failed: ${it.message}") }
+            if (CfStore.capturedPageFor(firstLink) != null) {
+                WvLog.i("load", "PRE-SOLVE skipped - a verified page capture already exists for this download url")
+            } else {
+                WvLog.i("load", "PRE-SOLVE: fetching the first download link NOW so the WebView opens here -> $firstLink")
+                runCatching {
+                    val r = cfGet(firstLink, referer = "$mainUrl/")
+                    WvLog.i("load", "pre-solve done -> code=${r.code}")
+                }.onFailure { WvLog.e("load", "pre-solve request failed: ${it.message}") }
+            }
         } else {
             WvLog.e("load", "NO download link available for pre-solve (no links parsed above)")
         }
@@ -596,7 +609,14 @@ class HindiAnimesZoneProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val doc = cfGet(pageUrl, referer = "$mainUrl/").document
+        // a page the WebView really verified is parsed from the captured html -
+        // one request less, and it works even when okhttp + cookies still get blocked
+        val captured = CfStore.capturedPageFor(pageUrl)
+        val doc = if (captured != null) {
+            Jsoup.parse(captured, pageUrl)
+        } else {
+            cfGet(pageUrl, referer = "$mainUrl/").document
+        }
         val buttons = doc.select("a.server-btn[href]")
         val labels = buttons.map { b -> b.attr("data-label").trim().ifBlank { b.text().trim() } }
         WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s): ${labels.joinToString(", ").ifBlank { "NONE" }}")

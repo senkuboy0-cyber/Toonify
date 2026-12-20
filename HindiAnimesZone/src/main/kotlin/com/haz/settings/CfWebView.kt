@@ -137,6 +137,38 @@ object CfStore {
         return (System.currentTimeMillis() - at).coerceAtLeast(0L)
     }
 
+    /** absolute epoch ms of the last cookie save (used to order "cookies are useless" marks). */
+    fun savedAtEpoch(url: String): Long? = savedAtMap[hostOf(url)]
+
+    // ── pages captured straight out of the WebView ──────────────────────
+    // When the WebView REALLY passes a wall for a url, the finished page html is
+    // kept here. Download pages are then parsed from this capture, so loadLinks
+    // works even when okhttp + cookies would still be blocked for that page.
+    private data class CapturedPage(val at: Long, val html: String)
+    private val captured = ConcurrentHashMap<String, CapturedPage>()
+
+    /** webView.url and the request url can differ in encoding ("%20" vs "+") - normalise. */
+    fun pageKey(url: String): String = url.substringBefore("#").trim().replace("%20", "+")
+
+    fun saveCapturedPage(url: String, html: String) {
+        if (html.isBlank()) return
+        val key = pageKey(url)
+        captured[key] = CapturedPage(System.currentTimeMillis(), html)
+        WvLog.i("CfStore", "captured page '$key' -> ${html.length} chars, server-btn=${if (html.contains("server-btn")) "YES" else "no"}")
+    }
+
+    /** html captured by the WebView for this url, valid for 10 minutes. */
+    fun capturedPageFor(url: String): String? {
+        val key = pageKey(url)
+        val c = captured[key] ?: return null
+        if (System.currentTimeMillis() - c.at > 10 * 60_000L) {
+            captured.remove(key)
+            return null
+        }
+        WvLog.i("CfStore", "capture HIT for '$key' (${c.html.length} chars, ${(System.currentTimeMillis() - c.at) / 1000}s old)")
+        return c.html
+    }
+
     /** Read the live CookieManager for every known host and persist what exists. */
     fun harvestFromCookieManager(extraUrl: String? = null) {
         val urls = buildList {
@@ -160,6 +192,7 @@ object CfStore {
         WvLog.i("CfStore", "all cookies cleared (user request)")
         cookieMap = mutableMapOf()
         savedAtMap = mutableMapOf()
+        captured.clear()
         userAgent = ""
         runCatching {
             val cm = CookieManager.getInstance()
@@ -221,13 +254,16 @@ object CfBypass {
         "cloudflare ray id", "performance & security by cloudflare", "protected by cloudflare",
         "ddos protection by cloudflare", "sorry, you have been blocked", "you are unable to access",
         "error 1020", "error 1015",
-        // human verification copy
-        "verify you are human", "verifying you are human", "confirm you are human",
+        // human verification copy. "Verify You're Human" is the EXACT title of this
+        // site's download-page gate - the apostrophe variants matter here.
+        "verify you", "verify you are human", "verify you're human", "verify you\u2019re human",
+        "you're human", "you\u2019re human", "verifying you are human", "confirm you are human",
         "proving you are human", "are you a robot", "verifying that you are not a robot",
         "human verification", "verification required", "robot check",
         "press & hold", "press and hold", "slide to verify",
         // the site's own WordPress bot wall (invisible reCAPTCHA, "lsrecap" theme helper)
         "bot verification", "bot check", "browser verification", "security check",
+        "haz_browser_proof",
         "please wait while we verify", "we are verifying", "lsrecap",
         // Google-style blocks
         "unusual traffic",
@@ -255,6 +291,25 @@ object CfBypass {
 
     private val hardMarkers = strongMarkers + broadOnlyMarkers
 
+    // markers so technical that even a big real content page can never contain them
+    private val strongAlways = listOf(
+        "cf_chl", "__cf_chl", "cf-chl", "cf-browser-verification", "lsrecaptcha-form"
+    )
+
+    /** Real wall pages are small (a few KB). Cloudflare injects its
+     *  "challenge-platform" script into EVERY real page of this site, so a marker
+     *  inside a big body is a real content page - only small bodies count. */
+    private const val STRONG_MAX_BODY = 100_000
+
+    /** Page COPY that only a challenge / verification page shows (lowercase).
+     *  The WebView poll matches this against document.body.innerText because some
+     *  gates pass WITHOUT the title changing - only the copy disappears. */
+    val gateCopyMarkers = listOf(
+        "verify you", "verifying you", "we are verifying", "checking your browser",
+        "just a moment", "attention required", "one more step", "please stand by",
+        "bot verification", "enable javascript and cookies to continue"
+    )
+
     // markers matched against the PAGE TITLE inside the WebView (poll loop)
     private val titleMarkers = listOf(
         "just a moment", "attention required", "checking your browser",
@@ -262,7 +317,10 @@ object CfBypass {
         "one more step", "bot verification", "verifying", "verification required",
         "security check", "human verification", "browser verification",
         "ddos-guard", "ddos protection", "access denied", "denied", "blocked",
-        "captcha", "are you a robot", "not a robot", "please wait", "webpage not available"
+        "captcha", "are you a robot", "not a robot", "please wait", "webpage not available",
+        // the "Verify You're Human" gate of the download pages - without these the
+        // WebView used to declare VERIFIED while the gate was still on screen
+        "verify you", "you're human", "you\u2019re human"
     )
 
     fun isBlocked(r: NiceResponse): Boolean {
@@ -270,14 +328,18 @@ object CfBypass {
         val blocked = when (r.code) {
             // hard block statuses: broad markers + empty bodies count
             403, 429, 503 -> t.isBlank() || hardMarkers.any { t.contains(it) }
-            // challenge bodies can arrive with status 200 as well
-            else -> strongMarkers.any { t.contains(it) }
+            // challenge bodies can arrive with status 200 as well. Cloudflare also
+            // injects its "challenge-platform" script into every real page of this
+            // site, so a bare marker inside a big body is a false positive - real
+            // walls are small pages, hence the body-size rule below.
+            else -> strongAlways.any { t.contains(it) } ||
+                (t.length < STRONG_MAX_BODY && strongMarkers.any { t.contains(it) })
         }
         if (blocked) {
             val why = when (r.code) {
                 403, 429, 503 -> if (t.isBlank()) "status ${r.code} + empty body"
                 else "status ${r.code} + marker '${hardMarkers.firstOrNull { t.contains(it) }}'"
-                else -> "marker '${strongMarkers.firstOrNull { t.contains(it) }}' on status ${r.code}"
+                else -> "marker '${strongAlways.firstOrNull { t.contains(it) } ?: strongMarkers.firstOrNull { t.contains(it) }}' on status ${r.code}"
             }
             WvLog.i("isBlocked", "BLOCKED: $why (body ${t.length} chars)")
         }
@@ -315,6 +377,24 @@ object CfBypass {
         return titleMarkers.any { t.contains(it) }
     }
 
+    /** host -> when a retry with freshly saved cookies was STILL blocked. */
+    private val cookiesFailedAt = ConcurrentHashMap<String, Long>()
+
+    /** A retry right after solving was still blocked: the saved cookies are useless
+     *  for this host, so the fresh-cookie false-positive guard must never skip again
+     *  (this exact deadlock was why the WebView "never" opened in loadLinks). */
+    fun markCookiesFailed(url: String) {
+        val h = CfStore.hostOf(url)
+        cookiesFailedAt[h] = System.currentTimeMillis()
+        WvLog.e("solveOnce", "$h -> cookies marked USELESS (retry after solve was still blocked) -> next real block reopens the WebView")
+    }
+
+    private fun cookiesKnownBad(url: String): Boolean {
+        val failedAt = cookiesFailedAt[CfStore.hostOf(url)] ?: return false
+        val savedAt = CfStore.savedAtEpoch(url) ?: return false
+        return failedAt > savedAt
+    }
+
     /** @param cookiesBefore the cookies the blocked request was sent with
      *  @param hardWall true when the response is a real wall page (challenge
      *         title / lsrecap form) - then the fresh-cookie guard is skipped,
@@ -323,8 +403,9 @@ object CfBypass {
         val host = CfStore.hostOf(url)
 
         // another parallel request already refreshed the cookies while we waited
+        // (unless those exact cookies were already proven useless by a failed retry)
         val nowCookies = CfStore.cookiesFor(url)
-        if (nowCookies.isNotBlank() && nowCookies != cookiesBefore) {
+        if (nowCookies.isNotBlank() && nowCookies != cookiesBefore && !cookiesKnownBad(url)) {
             WvLog.i("solveOnce", "$host -> another request already refreshed the cookies, reusing them (no WebView needed)")
             return@withLock true
         }
@@ -338,7 +419,7 @@ object CfBypass {
         // marker -> assume a false-positive marker match instead of nagging again.
         // A real wall page overrides this: expired cookies must reopen the WebView.
         val age = CfStore.cookieAgeMs(url)
-        if (!hardWall && age != null && age < FRESH_COOKIE_MS) {
+        if (!hardWall && !cookiesKnownBad(url) && age != null && age < FRESH_COOKIE_MS) {
             WvLog.e("solveOnce", "$host -> fresh cookies (${age / 60000}m old) + no real wall -> marker treated as false positive, WebView NOT opened")
             return@withLock false
         }
@@ -354,6 +435,7 @@ object CfBypass {
         if (ok) {
             // success resets the budget: a LATER cookie expiry can open the WebView again
             autoTries.remove(host)
+            cookiesFailedAt.remove(host)
         }
         WvLog.i("solveOnce", "$host -> WebView finished, cookies solved=$ok")
         ok
@@ -615,6 +697,7 @@ class CfWebViewDialog(
         shownAt = System.currentTimeMillis()
         webView.loadUrl(startUrl)
         WvLog.i("WebView", "dialog open, loading $startUrl (tv=$isTv)")
+        probeGateCopy()
         handler.postDelayed(poll, 1000)
         handler.postDelayed(autoClose, AUTO_CLOSE_MS)
         if (isTv) {
@@ -629,11 +712,29 @@ class CfWebViewDialog(
     /** Closes by itself once the challenge is passed and cookies are stored. */
     private var lastPollState: String? = null
 
+    /** last known "gate copy on page" answer from the JS probe (null = not probed yet) */
+    private var gateInBody: Boolean? = null
+
+    /** Some gates pass WITHOUT the title changing - only the verification copy
+     *  disappears. Probes the visible page text so the poll sees both cases. */
+    private fun probeGateCopy() {
+        runCatching {
+            webView.evaluateJavascript(
+                "(function(){try{return (document.body?document.body.innerText:'')}catch(e){return ''}})()"
+            ) { v ->
+                val body = runCatching { Gson().fromJson(v ?: "\"\"", String::class.java) }
+                    .getOrNull()?.lowercase().orEmpty()
+                gateInBody = CfBypass.gateCopyMarkers.any { body.contains(it) }
+            }
+        }
+    }
+
     private val poll = object : Runnable {
         override fun run() {
             if (saved || !isShowing) return
             val cookies = runCatching { CookieManager.getInstance().getCookie(webView.url ?: startUrl) }.getOrNull() ?: ""
-            val challenge = CfBypass.isChallengeTitle(webView.title)
+            probeGateCopy()
+            val challenge = CfBypass.isChallengeTitle(webView.title) || gateInBody == true
             val okPage = progressNow >= 100 && !challenge
             val stable = loadedSince > 0 && System.currentTimeMillis() - loadedSince > 2500
             if (okPage && cookies.isNotBlank() && (cookies.contains("cf_clearance") || stable)) {
@@ -651,7 +752,7 @@ class CfWebViewDialog(
                 else -> setChip("Page loaded - checking cookies", okColor)
             }
             // log only when the situation CHANGES, not every second
-            val state = "progress=$progressNow challenge=$challenge title='${webView.title}' cookies=[${WvLog.cookieNames(cookies)}]"
+            val state = "progress=$progressNow challenge=$challenge gateInBody=$gateInBody title='${webView.title}' cookies=[${WvLog.cookieNames(cookies)}]"
             if (state != lastPollState) {
                 lastPollState = state
                 WvLog.i("WebView", "waiting: $state")
@@ -677,7 +778,32 @@ class CfWebViewDialog(
         CfStore.harvestFromCookieManager(webView.url ?: startUrl)
         CfStore.userAgent = webView.settings.userAgentString ?: ""
         Toast.makeText(context, "Verified", Toast.LENGTH_SHORT).show()
-        handler.postDelayed({ runCatching { dismiss() } }, 700)
+        capturePageAndClose()
+    }
+
+    /** Saves the html of the page the WebView really verified: download pages are
+     *  then parsed from this capture, so loadLinks works even if okhttp with the
+     *  fresh cookies would still be blocked. */
+    private fun capturePageAndClose() {
+        val url = webView.url ?: startUrl
+        runCatching {
+            webView.evaluateJavascript(
+                "(document.documentElement?document.documentElement.outerHTML:'')"
+            ) { raw ->
+                val html = runCatching { Gson().fromJson(raw ?: "\"\"", String::class.java) }
+                    .getOrNull().orEmpty()
+                if (html.isBlank()) {
+                    WvLog.e("WebView", "page capture EMPTY for $url")
+                } else {
+                    CfStore.saveCapturedPage(url, html)
+                    if (url != startUrl) CfStore.saveCapturedPage(startUrl, html)
+                }
+                handler.postDelayed({ runCatching { dismiss() } }, 150)
+            }
+        }.onFailure {
+            WvLog.e("WebView", "page capture failed: ${it.message}")
+            handler.postDelayed({ runCatching { dismiss() } }, 150)
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────
