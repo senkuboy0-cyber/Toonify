@@ -537,6 +537,10 @@ class HindiAnimesZoneProvider : MainAPI() {
      * Parallel chains each hitting the wall was one reason the WebView seemed to
      * open "in a loop".
      * Each page lists a.server-btn download servers dispatched to the extractors.
+     *
+     * Every decision point that can stop a video url from reaching the player
+     * appends a reason to [why]; the final "RESULT:" lines list ALL reasons -
+     * that is the log that answers "why did loadLinks not send a video url".
      */
     override suspend fun loadLinks(
         data: String,
@@ -544,22 +548,37 @@ class HindiAnimesZoneProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val urls = data.split("\n").map { it.trim() }
-            .map { it.removePrefix("$mainUrl/") }
+        val why = mutableListOf<String>()
+
+        val raw = data.split("\n").map { it.trim() }.filter { it.isNotBlank() }
+        if (raw.isEmpty()) why.add("loadLinks data is BLANK - load() stored no download urls in this episode/movie")
+        val urls = raw.map { it.removePrefix("$mainUrl/") }
             .filter { it.startsWith("http") }
             .distinct()
+        if (raw.isNotEmpty() && urls.isEmpty()) {
+            why.add("loadLinks had ${raw.size} non-blank line(s) but NONE started with http: data='${data.take(120)}'")
+        }
         WvLog.i("loadLinks", "received data='${data.take(180)}' -> ${urls.size} download page(s): ${urls.joinToString(" | ")}")
         if (urls.isEmpty()) WvLog.e("loadLinks", "NO download urls arrived -> nothing will be played (check the load() structure lines above)")
 
         var any = false
         for (u in urls) {
-            val ok = runCatching { processDownloadPage(u, subtitleCallback, callback) }
+            val ok = runCatching { processDownloadPage(u, subtitleCallback, callback, why) }
                 .getOrElse {
+                    why.add("$u: processDownloadPage CRASHED: ${it.javaClass.simpleName}: ${it.message}")
                     WvLog.e("loadLinks", "download page failed $u: ${it.message}")
                     false
                 }
             if (ok) WvLog.i("loadLinks", "download page $u -> links dispatched to extractors")
             any = any || ok
+        }
+
+        // THE verdict: one place that says exactly why (or why not) a video url was sent
+        if (any) {
+            WvLog.i("loadLinks", "RESULT: video url(s) WERE sent to the player (see the 'server' lines above for counts)")
+        } else {
+            WvLog.e("loadLinks", "RESULT: NO video url was sent to the player. ${why.size} reason(s):")
+            why.forEachIndexed { idx, r -> WvLog.e("loadLinks", "  reason ${idx + 1}: $r") }
         }
         return any
     }
@@ -583,7 +602,8 @@ class HindiAnimesZoneProvider : MainAPI() {
     private suspend fun processDownloadPage(
         pageUrl: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        why: MutableList<String>
     ): Boolean {
         // 1) a page the WebView really verified earlier is parsed from the capture
         val captured = CfStore.capturedPageFor(pageUrl)
@@ -591,27 +611,39 @@ class HindiAnimesZoneProvider : MainAPI() {
             val buttons = Jsoup.parse(captured, pageUrl).select("a.server-btn[href]")
             if (buttons.isNotEmpty()) {
                 WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM CAPTURE")
-                return dispatchButtons(buttons, pageUrl, subtitleCallback, callback)
+                return dispatchButtons(buttons, pageUrl, subtitleCallback, callback, why)
             }
+            why.add("$pageUrl: saved WebView capture (${captured.length} chars) has NO a.server-btn -> cannot dispatch anything from it")
             WvLog.i("downloadPage", "capture for $pageUrl has no server-btn -> falling back to a live fetch")
+        } else {
+            WvLog.i("downloadPage", "$pageUrl -> no saved capture, trying a live HTTP fetch")
         }
 
         // 2) plain request with the saved cookies (cfGet never opens a WebView)
         val r = runCatching { cfGet(pageUrl, referer = "$mainUrl/") }.getOrNull()
-        if (r != null && !CfBypass.isBlocked(r)) {
+        if (r == null) {
+            why.add("$pageUrl: cfGet CRASHED (network error / timeout) -> no html at all, nothing to parse")
+        } else if (!CfBypass.isBlocked(r)) {
             val buttons = r.document.select("a.server-btn[href]")
             if (buttons.isNotEmpty()) {
                 WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM HTTP (code=${r.code})")
-                return dispatchButtons(buttons, pageUrl, subtitleCallback, callback)
+                return dispatchButtons(buttons, pageUrl, subtitleCallback, callback, why)
             }
             // fine page but no buttons: markup changed or the post has no links.
             // Opening any WebView would NOT help - so none is opened.
+            why.add(
+                "$pageUrl: HTTP OK (code=${r.code}, ${r.document.html().length} chars) but the page contains NO a.server-btn " +
+                    "-> markup changed or the post has no downloads. Page title='${r.document.title().take(80).ifBlank { "(no title)" }}'"
+            )
             WvLog.e("downloadPage", "$pageUrl is NOT blocked but has NO a.server-btn -> markup changed or the post has no downloads; NO WebView opened")
             return false
+        } else {
+            why.add("$pageUrl: HTTP request BLOCKED by Cloudflare (code=${r.code}) -> waiting for the WebView engine")
         }
 
         // 3) the page really is walled -> the WebView engine is needed
         if (!CfStore.autoWebView) {
+            why.add("$pageUrl: page IS Cloudflare-walled but the Auto WebView switch is OFF in Settings -> cannot pass the wall")
             WvLog.e("downloadPage", "$pageUrl is blocked but the Auto WebView switch is OFF in Settings -> giving up")
             return false
         }
@@ -629,7 +661,7 @@ class HindiAnimesZoneProvider : MainAPI() {
                     val buttons = Jsoup.parse(c, pageUrl).select("a.server-btn[href]")
                     if (buttons.isNotEmpty()) {
                         WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM CAPTURE (after solve)")
-                        return dispatchButtons(buttons, pageUrl, subtitleCallback, callback)
+                        return dispatchButtons(buttons, pageUrl, subtitleCallback, callback, why)
                     }
                 }
                 val r2 = runCatching { cfGet(pageUrl, referer = "$mainUrl/") }.getOrNull()
@@ -637,11 +669,13 @@ class HindiAnimesZoneProvider : MainAPI() {
                     val buttons = r2.document.select("a.server-btn[href]")
                     if (buttons.isNotEmpty()) {
                         WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM HTTP after solve")
-                        return dispatchButtons(buttons, pageUrl, subtitleCallback, callback)
+                        return dispatchButtons(buttons, pageUrl, subtitleCallback, callback, why)
                     }
                 }
+                why.add("$pageUrl: visible WebView solve SUCCEEDED but neither the capture${if (c != null) " (${c.length} chars)" else " (none)"} nor the http response contained a.server-btn")
                 WvLog.e("downloadPage", "solve succeeded but okhttp still cannot read the page -> trying the silent fetch")
             } else {
+                why.add("$pageUrl: visible WebView solve declined or FAILED (cookies stayed stale) - see the solveOnce lines above")
                 WvLog.e("downloadPage", "visible solve declined or failed -> trying the silent fetch")
             }
         } else {
@@ -656,8 +690,11 @@ class HindiAnimesZoneProvider : MainAPI() {
             val buttons = Jsoup.parse(html, pageUrl).select("a.server-btn[href]")
             if (buttons.isNotEmpty()) {
                 WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM SILENT FETCH")
-                return dispatchButtons(buttons, pageUrl, subtitleCallback, callback)
+                return dispatchButtons(buttons, pageUrl, subtitleCallback, callback, why)
             }
+            why.add("$pageUrl: silent WebView fetch returned html (${html.length} chars) but it has NO a.server-btn -> wall passed yet no buttons in the markup")
+        } else {
+            why.add("$pageUrl: silent WebView fetch returned NULL (offscreen engine produced no html - activity may be gone or engine failed)")
         }
 
         // 3c) last resort: a visible solve even though the cookies were fresh
@@ -670,44 +707,74 @@ class HindiAnimesZoneProvider : MainAPI() {
                     val buttons = Jsoup.parse(c, pageUrl).select("a.server-btn[href]")
                     if (buttons.isNotEmpty()) {
                         WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM CAPTURE (last resort)")
-                        return dispatchButtons(buttons, pageUrl, subtitleCallback, callback)
+                        return dispatchButtons(buttons, pageUrl, subtitleCallback, callback, why)
                     }
                 }
+                why.add("$pageUrl: last-resort visible WebView solved but the capture has NO a.server-btn")
+            } else {
+                why.add("$pageUrl: last-resort visible WebView did NOT solve the wall (user closed / budget spent / still challenged)")
             }
         }
 
+        why.add("$pageUrl: GAVE UP - every source (capture / http / solve / silent fetch) produced no usable a.server-btn")
         WvLog.e("downloadPage", "giving up on $pageUrl - no server buttons could be obtained")
         return false
     }
 
-    /** Sends every a.server-btn of a download page to its matching extractor. */
+    /**
+     * Sends every a.server-btn of a download page to its matching extractor.
+     * Every skipped / failed button is recorded in [why] so the final RESULT
+     * lines can say exactly why no video url reached the player.
+     */
     private suspend fun dispatchButtons(
         buttons: org.jsoup.select.Elements,
         pageUrl: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        why: MutableList<String>
     ): Boolean {
         var found = false
-        for (btn in buttons) {
+        var attempted = 0
+        for ((idx, btn) in buttons.withIndex()) {
             val link = btn.attr("href").trim()
-            if (link.isBlank()) continue
+            if (link.isBlank()) {
+                why.add("$pageUrl: server button #${idx + 1} ('${btn.text().trim().take(40)}') has a BLANK href - skipped, nothing to send to an extractor")
+                continue
+            }
             val server = btn.attr("data-label").trim().ifBlank { btn.text().trim() }
-            if (server.isBlank()) continue
-            val ok = runCatching {
-                invokeServerExtractor(server, link, pageUrl, subtitleCallback, callback)
-            }.getOrDefault(false)
+            if (server.isBlank()) {
+                why.add("$pageUrl: server button #${idx + 1} at '${link.take(70)}' has NEITHER data-label NOR text -> cannot pick an extractor, skipped")
+                continue
+            }
+            attempted++
+            val ok = runCatching { invokeServerExtractor(server, link, pageUrl, subtitleCallback, callback, why) }
+                .getOrElse {
+                    why.add("$pageUrl: extractor for '$server' ('${link.take(70)}') CRASHED: ${it.javaClass.simpleName}: ${it.message}")
+                    false
+                }
+            if (ok) {
+                WvLog.i("server", "button #$idx '$server' produced video link(s)")
+            }
             found = found || ok
+        }
+        if (!found && attempted > 0) {
+            why.add("$pageUrl: $attempted server button(s) were dispatched to extractors but EVERY one returned 0 video links - see the 'server' reasons below")
         }
         return found
     }
 
-    /** Dispatches one download server button to the matching extractor. */
+    /**
+     * Dispatches one download server button to the matching extractor.
+     * Records in [why] WHY it emitted 0 links (skipped host, missing extractor,
+     * extractor crash, or extractor ran but produced nothing).
+     */
     private suspend fun invokeServerExtractor(
         server: String,
         url: String,
         referer: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        why: MutableList<String>
     ): Boolean {
         // count what the extractor actually emits so empty results report failure
         var emitted = 0
@@ -716,40 +783,65 @@ class HindiAnimesZoneProvider : MainAPI() {
             callback(link)
         }
         WvLog.i("server", "dispatch '$server' -> $url")
+
+        /** shared verdict for a named extractor that has finished running */
+        suspend fun finish(host: String): Boolean {
+            if (emitted == 0) {
+                why.add("'$server' ($url): the $host extractor RAN but emitted 0 video links - host layout changed or the url was rejected (see its own log lines)")
+                WvLog.e("server", "'$server' -> $host extractor finished with emitted=0 -> no video url from this button")
+            } else {
+                WvLog.i("server", "'$server' -> $host emitted=$emitted video link(s)")
+            }
+            return emitted > 0
+        }
+
         when {
             server.contains("gdflix", true) || url.contains("gdflix", true) -> {
                 gdflix.getUrl(url, referer, subtitleCallback, counting)
+                return finish("gdflix")
             }
 
             server.contains("filepress", true) || url.contains("filepress", true) ||
                 url.contains("filebee", true) -> {
                 filepress.getUrl(url, referer, subtitleCallback, counting)
+                return finish("filepress")
             }
 
             server.contains("gdshare", true) || url.contains("gdshare", true) -> {
                 gdshare.getUrl(url, referer, subtitleCallback, counting)
+                return finish("gdshare")
             }
 
             server.contains("pixeldrain", true) || url.contains("pixeldra", true) -> {
                 pixeldrain.getUrl(url, referer, subtitleCallback, counting)
+                return finish("pixeldrain")
             }
 
             // MEGA and other non-streamable hosts are skipped silently
             server.contains("mega", true) -> {
+                why.add("'$server' ($url): mega / non-streamable host - skipped BY DESIGN, no video url possible from this button")
                 WvLog.i("server", "'$server' skipped (mega / non-streamable host)")
                 return false
             }
 
             else -> {
                 val ok = runCatching { loadExtractor(url, referer, subtitleCallback, counting) }
-                    .onFailure { WvLog.e("server", "loadExtractor($url) failed: ${it.message}") }
+                    .onFailure {
+                        WvLog.e("server", "loadExtractor($url) failed: ${it.message}")
+                        why.add("'$server' ($url): no dedicated extractor matched and generic loadExtractor CRASHED: ${it.message}")
+                    }
                     .isSuccess
-                WvLog.i("server", "generic loadExtractor '$server' -> emitted=$emitted ok=$ok")
-                return ok
+                if (!ok) {
+                    // reason already added by onFailure above
+                } else if (emitted == 0) {
+                    why.add("'$server' ($url): generic loadExtractor ran fine but NO CloudStream extractor accepted this url -> 0 video links")
+                    WvLog.e("server", "generic loadExtractor '$server' -> ok=true but emitted=0 (no extractor handles this host)")
+                } else {
+                    WvLog.i("server", "generic loadExtractor '$server' -> emitted=$emitted ok=$ok")
+                }
+                return ok && emitted > 0
             }
         }
-        WvLog.i("server", "'$server' finished -> emitted=$emitted")
-        return emitted > 0
     }
 }
 
