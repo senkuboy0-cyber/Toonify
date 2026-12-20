@@ -37,8 +37,11 @@ import java.util.concurrent.ConcurrentHashMap
  *             cannot use -> an INVISIBLE offscreen WebView fetch (CfSilentFetch).
  *             Mainpage, search and load NEVER open the WebView - and neither does
  *             anything else.
- *             The page lists a.server-btn links (GDFlix, MEGA, GDShare, FilePress, PixelDrain)
- *             which are resolved by the extractors in Extractor.kt.
+ *             The page lists download-server buttons (a.server-btn historically;
+ *             see serverButtons() for the full fallback chain - class-based and
+ *             host-based - and dumpStructure() for the ground-truth log) which
+ *             are resolved by the extractors in Extractor.kt, plus DIRECT
+ *             .mkv/.mp4 links that are emitted as-is.
  *
  * Download-link markup (verified against the live site):
  *             div.episode > span.episode-title + span.language + div.button-group (older: div.btn-group)
@@ -536,7 +539,7 @@ class HindiAnimesZoneProvider : MainAPI() {
      * trigger the single WebView solve, later pages reuse its cookies and captures.
      * Parallel chains each hitting the wall was one reason the WebView seemed to
      * open "in a loop".
-     * Each page lists a.server-btn download servers dispatched to the extractors.
+     * Each page lists download-server buttons (see serverButtons) dispatched to the extractors.
      *
      * Every decision point that can stop a video url from reaching the player
      * appends a reason to [why]; the final "RESULT:" lines list ALL reasons -
@@ -608,12 +611,12 @@ class HindiAnimesZoneProvider : MainAPI() {
         // 1) a page the WebView really verified earlier is parsed from the capture
         val captured = CfStore.capturedPageFor(pageUrl)
         if (captured != null) {
-            val buttons = Jsoup.parse(captured, pageUrl).select("a.server-btn[href]")
+            val buttons = serverButtons(Jsoup.parse(captured, pageUrl))
             if (buttons.isNotEmpty()) {
                 WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM CAPTURE")
                 return dispatchButtons(buttons, pageUrl, subtitleCallback, callback, why)
             }
-            why.add("$pageUrl: saved WebView capture (${captured.length} chars) has NO a.server-btn -> cannot dispatch anything from it")
+            why.add("$pageUrl: saved WebView capture (${captured.length} chars) has NO server buttons -> cannot dispatch anything from it")
             WvLog.i("downloadPage", "capture for $pageUrl has no server-btn -> falling back to a live fetch")
         } else {
             WvLog.i("downloadPage", "$pageUrl -> no saved capture, trying a live HTTP fetch")
@@ -624,18 +627,35 @@ class HindiAnimesZoneProvider : MainAPI() {
         if (r == null) {
             why.add("$pageUrl: cfGet CRASHED (network error / timeout) -> no html at all, nothing to parse")
         } else if (!CfBypass.isBlocked(r)) {
-            val buttons = r.document.select("a.server-btn[href]")
+            val buttons = serverButtons(r.document)
             if (buttons.isNotEmpty()) {
                 WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM HTTP (code=${r.code})")
                 return dispatchButtons(buttons, pageUrl, subtitleCallback, callback, why)
             }
-            // fine page but no buttons: markup changed or the post has no links.
-            // Opening any WebView would NOT help - so none is opened.
+            // fine page but NO recognizable buttons: dump the REAL markup (ground
+            // truth for the selectors), then try ONE invisible offscreen fetch -
+            // the buttons may be built by JavaScript. No visible dialog ever.
+            WvLog.e("downloadPage", "$pageUrl is NOT blocked (code=${r.code}, title='${r.document.title().take(80).ifBlank { "(no title)" }}') but has NO server buttons -> structure DUMP follows")
+            dumpStructure(r.document, "static")
+            WvLog.i("downloadPage", "$pageUrl: trying ONE invisible offscreen fetch (buttons may be JS-rendered)")
+            val html2 = runCatching { CfSilentFetch.fetchHtml(pageUrl) }.getOrNull()
+            if (html2 != null) {
+                CfStore.saveCapturedPage(pageUrl, html2)
+                val b2 = serverButtons(Jsoup.parse(html2, pageUrl))
+                if (b2.isNotEmpty()) {
+                    WvLog.i("downloadPage", "$pageUrl -> ${b2.size} server button(s) FROM RENDERED PAGE (invisible fetch)")
+                    return dispatchButtons(b2, pageUrl, subtitleCallback, callback, why)
+                }
+                WvLog.e("downloadPage", "$pageUrl: the RENDERED page also has no server buttons -> its structure DUMP follows")
+                dumpStructure(Jsoup.parse(html2, pageUrl), "rendered")
+            } else {
+                why.add("$pageUrl: invisible offscreen fetch returned NULL (no activity or WebView engine failed)")
+            }
             why.add(
-                "$pageUrl: HTTP OK (code=${r.code}, ${r.document.html().length} chars) but the page contains NO a.server-btn " +
-                    "-> markup changed or the post has no downloads. Page title='${r.document.title().take(80).ifBlank { "(no title)" }}'"
+                "$pageUrl: HTTP OK (code=${r.code}, ${r.document.html().length} chars) but NO recognizable download-server button " +
+                    "(checked a.server-btn, btn/button classes, known file-host hrefs, direct .mkv/.mp4) - the structure DUMP above shows the real markup"
             )
-            WvLog.e("downloadPage", "$pageUrl is NOT blocked but has NO a.server-btn -> markup changed or the post has no downloads; NO WebView opened")
+            WvLog.e("downloadPage", "$pageUrl: giving up on this page - no visible WebView was opened")
             return false
         } else {
             why.add("$pageUrl: HTTP request BLOCKED by Cloudflare (code=${r.code}) -> waiting for the WebView engine")
@@ -658,7 +678,7 @@ class HindiAnimesZoneProvider : MainAPI() {
             if (solved) {
                 val c = CfStore.capturedPageFor(pageUrl)
                 if (c != null) {
-                    val buttons = Jsoup.parse(c, pageUrl).select("a.server-btn[href]")
+                    val buttons = serverButtons(Jsoup.parse(c, pageUrl))
                     if (buttons.isNotEmpty()) {
                         WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM CAPTURE (after solve)")
                         return dispatchButtons(buttons, pageUrl, subtitleCallback, callback, why)
@@ -666,13 +686,13 @@ class HindiAnimesZoneProvider : MainAPI() {
                 }
                 val r2 = runCatching { cfGet(pageUrl, referer = "$mainUrl/") }.getOrNull()
                 if (r2 != null && !CfBypass.isBlocked(r2)) {
-                    val buttons = r2.document.select("a.server-btn[href]")
+                    val buttons = serverButtons(r2.document)
                     if (buttons.isNotEmpty()) {
                         WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM HTTP after solve")
                         return dispatchButtons(buttons, pageUrl, subtitleCallback, callback, why)
                     }
                 }
-                why.add("$pageUrl: visible WebView solve SUCCEEDED but neither the capture${if (c != null) " (${c.length} chars)" else " (none)"} nor the http response contained a.server-btn")
+                why.add("$pageUrl: visible WebView solve SUCCEEDED but neither the capture${if (c != null) " (${c.length} chars)" else " (none)"} nor the http response contained server buttons")
                 WvLog.e("downloadPage", "solve succeeded but okhttp still cannot read the page -> trying the silent fetch")
             } else {
                 why.add("$pageUrl: visible WebView solve declined or FAILED (cookies stayed stale) - see the solveOnce lines above")
@@ -687,12 +707,13 @@ class HindiAnimesZoneProvider : MainAPI() {
         val html = CfSilentFetch.fetchHtml(pageUrl)
         if (html != null) {
             CfStore.saveCapturedPage(pageUrl, html)
-            val buttons = Jsoup.parse(html, pageUrl).select("a.server-btn[href]")
+            val buttons = serverButtons(Jsoup.parse(html, pageUrl))
             if (buttons.isNotEmpty()) {
                 WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM SILENT FETCH")
                 return dispatchButtons(buttons, pageUrl, subtitleCallback, callback, why)
             }
-            why.add("$pageUrl: silent WebView fetch returned html (${html.length} chars) but it has NO a.server-btn -> wall passed yet no buttons in the markup")
+            dumpStructure(Jsoup.parse(html, pageUrl), "silent")
+            why.add("$pageUrl: silent WebView fetch returned html (${html.length} chars) but it has NO server buttons -> wall passed yet no buttons (structure dumped)")
         } else {
             why.add("$pageUrl: silent WebView fetch returned NULL (offscreen engine produced no html - activity may be gone or engine failed)")
         }
@@ -704,25 +725,67 @@ class HindiAnimesZoneProvider : MainAPI() {
             if (solved) {
                 val c = CfStore.capturedPageFor(pageUrl)
                 if (c != null) {
-                    val buttons = Jsoup.parse(c, pageUrl).select("a.server-btn[href]")
+                    val buttons = serverButtons(Jsoup.parse(c, pageUrl))
                     if (buttons.isNotEmpty()) {
                         WvLog.i("downloadPage", "$pageUrl -> ${buttons.size} server button(s) FROM CAPTURE (last resort)")
                         return dispatchButtons(buttons, pageUrl, subtitleCallback, callback, why)
                     }
                 }
-                why.add("$pageUrl: last-resort visible WebView solved but the capture has NO a.server-btn")
+                why.add("$pageUrl: last-resort visible WebView solved but the capture has NO server buttons")
             } else {
                 why.add("$pageUrl: last-resort visible WebView did NOT solve the wall (user closed / budget spent / still challenged)")
             }
         }
 
-        why.add("$pageUrl: GAVE UP - every source (capture / http / solve / silent fetch) produced no usable a.server-btn")
+        why.add("$pageUrl: GAVE UP - every source (capture / http / solve / silent fetch) produced no usable server buttons (structure dumped where available)")
         WvLog.e("downloadPage", "giving up on $pageUrl - no server buttons could be obtained")
         return false
     }
 
     /**
-     * Sends every a.server-btn of a download page to its matching extractor.
+     * The download-server buttons of a download1.php page - with a FALLBACK
+     * chain, because the theme can change its markup at any time. The primary
+     * selector stays a.server-btn; class-based and host-based fallbacks catch
+     * renamed buttons, and dumpStructure() logs the real markup when nothing
+     * matches. NEVER throws - a bad selector only yields an empty Elements.
+     */
+    private fun serverButtons(doc: Document): org.jsoup.select.Elements {
+        doc.select("a.server-btn[href]").takeIf { it.isNotEmpty() }?.let { return it }
+        doc.select(
+            "a.btn[href], a.button[href], .btn-group a[href], .button-group a[href], " +
+                "a.download-btn[href], a.dl-btn[href], a[class*=server][href]"
+        ).takeIf { it.isNotEmpty() }?.let { return it }
+        return doc.select(
+            "a[href*=gdflix], a[href*=filepress], a[href*=filebee], a[href*=gdshare], " +
+                "a[href*=pixeldrain], a[href*=drive.google], a[href*=mega.nz], a[href*=terabox], " +
+                "a[href*=gofile], a[href*=.mkv], a[href*=.mp4]"
+        )
+    }
+
+    /**
+     * Logs the REAL markup of a download page that yielded no buttons: every
+     * anchor, every button-ish element, iframes, forms and urls from inline
+     * scripts. This is the ground truth used to fix the selectors.
+     */
+    private fun dumpStructure(doc: Document, variant: String) {
+        WvLog.e("structure", "DUMP [$variant] ground truth of the page markup:")
+        val anchors = doc.select("a[href]")
+        WvLog.i("structure", "  a[href] total=${anchors.size}")
+        anchors.take(25).forEach { a ->
+            WvLog.i("structure", "    <a> class='${a.className().take(60)}' text='${a.text().trim().take(40)}' href=${a.attr("href").take(110)}")
+        }
+        doc.select("[class*=btn], [class*=server], [id*=btn], [id*=server], button").take(15).forEach { el ->
+            WvLog.i("structure", "    <${el.tagName()}> class='${el.className().take(60)}' id='${el.id().take(30)}' text='${el.text().trim().take(40)}' data-href='${el.attr("data-href").take(80)}'")
+        }
+        doc.select("iframe[src]").take(5).forEach { WvLog.i("structure", "    <iframe> src=${it.attr("src").take(110)}") }
+        doc.select("form[action]").take(5).forEach { WvLog.i("structure", "    <form> action=${it.attr("action").take(110)}") }
+        val inline = doc.select("script").joinToString("\n") { it.data() }
+        Regex("""https?://[^"'\\\s<>]{8,120}""").findAll(inline).map { it.value }.distinct().take(12)
+            .forEach { WvLog.i("structure", "    script url: $it") }
+    }
+
+    /**
+     * Sends every download-server button of a page to its matching extractor.
      * Every skipped / failed button is recorded in [why] so the final RESULT
      * lines can say exactly why no video url reached the player.
      */
@@ -736,9 +799,19 @@ class HindiAnimesZoneProvider : MainAPI() {
         var found = false
         var attempted = 0
         for ((idx, btn) in buttons.withIndex()) {
-            val link = btn.attr("href").trim()
-            if (link.isBlank()) {
+            val raw = btn.attr("href").trim()
+            if (raw.isBlank()) {
                 why.add("$pageUrl: server button #${idx + 1} ('${btn.text().trim().take(40)}') has a BLANK href - skipped, nothing to send to an extractor")
+                continue
+            }
+            val link = if (raw.startsWith("http")) raw else btn.absUrl("href").ifBlank { raw }
+            val low = link.lowercase()
+            if (low.startsWith("javascript:") || low.startsWith("#")) {
+                why.add("$pageUrl: server button #${idx + 1} '${btn.text().trim().take(30)}' links to javascript/anchor only - not a real url, skipped")
+                continue
+            }
+            if (low.contains("download1.php")) {
+                why.add("$pageUrl: server button #${idx + 1} '${btn.text().trim().take(30)}' points back to a download1.php page - skipped")
                 continue
             }
             val server = btn.attr("data-label").trim().ifBlank { btn.text().trim() }
@@ -822,6 +895,24 @@ class HindiAnimesZoneProvider : MainAPI() {
                 why.add("'$server' ($url): mega / non-streamable host - skipped BY DESIGN, no video url possible from this button")
                 WvLog.i("server", "'$server' skipped (mega / non-streamable host)")
                 return false
+            }
+
+            // a DIRECT file link (.mkv/.mp4/...): follow redirects once, emit as-is
+            Regex("""\.(mkv|mp4|avi|webm|m4v)(\?|$)""", RegexOption.IGNORE_CASE).containsMatchIn(url) -> {
+                val final = runCatching { resolveFinalUrl(url, referer) }.getOrNull() ?: url
+                if (final.startsWith("http")) {
+                    WvLog.i("server", "'$server' is a DIRECT file link -> emitted after redirect check (final=${final.take(90)})")
+                    callback(
+                        newExtractorLink("Direct", "Direct [$server]", final, ExtractorLinkType.VIDEO) {
+                            this.quality = qualityFromReferer(referer)
+                            this.headers = mapOf("Referer" to referer)
+                        }
+                    )
+                    emitted++
+                } else {
+                    why.add("'$server' ($url): direct file link but resolveFinalUrl produced nothing usable")
+                }
+                return finish("direct-file")
             }
 
             else -> {
