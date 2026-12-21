@@ -154,6 +154,7 @@ class AniLightProvider : MainAPI() {
                 this.score = score
                 this.recommendations = recommendations
                 this.actors = emptyList()
+                suppressTrailersAndCountdown()
             }
         }
 
@@ -277,6 +278,7 @@ class AniLightProvider : MainAPI() {
             this.score = score
             this.recommendations = recommendations
             this.actors = emptyList()
+            suppressTrailersAndCountdown()
             addEpisodes(DubStatus.Subbed, subEpisodes)
             addEpisodes(DubStatus.Dubbed, dubEpisodes)
             addSeasonNames(seasonNames)
@@ -394,6 +396,18 @@ class AniLightProvider : MainAPI() {
                 subEpisodes = item.subEpisodes
             )
         }
+    }
+
+    /**
+     * Keeps trailers and the "next episode airs in ..." countdown off the
+     * details page. CloudStream's sync metadata (AniList etc.) adds both to
+     * the response after load(): addTrailer() appends to `trailers`, which
+     * [NoTrailers] refuses, and the countdown UI only shows `nextAiring`
+     * when its unixTime is in the future, which the 0 placeholder never is.
+     */
+    private fun LoadResponse.suppressTrailersAndCountdown() {
+        this.trailers = NoTrailers()
+        this.nextAiring = NextAiring(0, 0)
     }
 
     private fun typeOf(format: String?): TvType = when (format?.uppercase()) {
@@ -846,6 +860,18 @@ data class AniLightSourcesResponse(
     @JsonProperty("tracks") val tracks: List<AniLightTrack>? = null,
     @JsonProperty("provider") val provider: String? = null
 )
+
+/**
+ * A trailers list that ignores addTrailer(): CloudStream's sync metadata
+ * (AniList etc.) appends trailer urls to the response after load(), and
+ * this keeps the details page free of them.
+ */
+private class NoTrailers : AbstractMutableList<TrailerData>() {
+    override val size: Int get() = 0
+    override fun get(index: Int): TrailerData = throw IndexOutOfBoundsException()
+    override fun add(index: Int, element: TrailerData) { /* refuse additions */ }
+    override fun removeAt(index: Int): TrailerData = throw IndexOutOfBoundsException()
+}
 
 // Episode payload passed through CloudStream to loadLinks(). `lang` is the
 // dub status of the list the episode was opened from ("sub"/"dub"), or null

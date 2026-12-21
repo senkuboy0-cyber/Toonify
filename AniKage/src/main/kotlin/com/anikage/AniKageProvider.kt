@@ -19,6 +19,9 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import org.jsoup.Jsoup
 import java.net.URLEncoder
 import kotlin.math.abs
@@ -142,12 +145,34 @@ class AniKageProvider : MainAPI() {
         val logo = logoList.randomOrNull(Random(System.nanoTime())) ?: tmdbArt?.logo
         val background = backdropList.randomOrNull(Random(System.nanoTime())) ?: tmdbArt?.backdrop
 
-        val recommendations = info.recommendations.orEmpty().mapNotNull { rec ->
-            val recSlug = rec.slug ?: return@mapNotNull null
-            val recTitle = displayTitle(rec.title) ?: return@mapNotNull null
-            newAnimeSearchResponse(recTitle, "$mainUrl/anime/info/$recSlug", typeOf(rec.format)) {
+        // The recommendations endpoint returns no score or dub/sub counts, so
+        // each rec gets one small browse lookup; the lookup result is only used
+        // when its slug matches the rec, keeping the card data exact.
+        suspend fun enrichRec(recSlug: String, recTitle: String, rec: AniKageRecommendation): SearchResponse? {
+            val item = runCatching {
+                app.get("$apiBase/browse?q=${encode(recTitle)}&limit=5", headers = headers)
+                    .parsedSafe<AniKageBrowseResponse>()?.data.orEmpty()
+                    .firstOrNull { it.slug == recSlug }
+            }.getOrNull()
+            return newAnimeSearchResponse(recTitle, "$mainUrl/anime/info/$recSlug", typeOf(rec.format)) {
                 this.posterUrl = rec.coverImage
+                item?.averageScore?.let { this.score = Score.from10(it / 10.0) }
+                // Dub/sub badge next to the score on recommendation cards.
+                addDubStatus(
+                    dubExist = (item?.dubCount ?: 0) > 0,
+                    subExist = (item?.subCount ?: 0) > 0,
+                    dubEpisodes = item?.dubCount,
+                    subEpisodes = item?.subCount
+                )
             }
+        }
+
+        val recommendations = coroutineScope {
+            info.recommendations.orEmpty().mapNotNull { rec ->
+                val recSlug = rec.slug ?: return@mapNotNull null
+                val recTitle = displayTitle(rec.title) ?: return@mapNotNull null
+                async { runCatching { enrichRec(recSlug, recTitle, rec) }.getOrNull() }
+            }.awaitAll().filterNotNull()
         }
 
         // parsedSafe<List<T>>() erases the generic type at runtime and yields LinkedHashMap
@@ -170,6 +195,7 @@ class AniKageProvider : MainAPI() {
                 this.score = score
                 this.recommendations = recommendations
                 this.actors = emptyList()
+                suppressTrailersAndCountdown()
             }
         }
 
@@ -212,6 +238,7 @@ class AniKageProvider : MainAPI() {
             this.score = score
             this.recommendations = recommendations
             this.actors = emptyList()
+            suppressTrailersAndCountdown()
             addEpisodes(DubStatus.Subbed, subEpisodes)
             addEpisodes(DubStatus.Dubbed, dubEpisodes)
         }
@@ -372,6 +399,18 @@ class AniKageProvider : MainAPI() {
                 subEpisodes = item.subCount
             )
         }
+    }
+
+    /**
+     * Keeps trailers and the "next episode airs in ..." countdown off the
+     * details page. CloudStream's sync metadata (AniList etc.) adds both to
+     * the response after load(): addTrailer() appends to `trailers`, which
+     * [NoTrailers] refuses, and the countdown UI only shows `nextAiring`
+     * when its unixTime is in the future, which the 0 placeholder never is.
+     */
+    private fun LoadResponse.suppressTrailersAndCountdown() {
+        this.trailers = NoTrailers()
+        this.nextAiring = NextAiring(0, 0)
     }
 
     private fun typeOf(format: String?): TvType = when (format?.uppercase()) {
@@ -555,6 +594,18 @@ class AniKageProvider : MainAPI() {
 
 /** Embed/player url routed to a host-specific extractor in the second pass. */
 private class Iframe(val url: String, val host: String)
+
+/**
+ * A trailers list that ignores addTrailer(): CloudStream's sync metadata
+ * (AniList etc.) appends trailer urls to the response after load(), and
+ * this keeps the details page free of them.
+ */
+private class NoTrailers : AbstractMutableList<TrailerData>() {
+    override val size: Int get() = 0
+    override fun get(index: Int): TrailerData = throw IndexOutOfBoundsException()
+    override fun add(index: Int, element: TrailerData) { /* refuse additions */ }
+    override fun removeAt(index: Int): TrailerData = throw IndexOutOfBoundsException()
+}
 
 // ------------------------------------------------------------ Browse/search
 
