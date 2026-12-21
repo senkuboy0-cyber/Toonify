@@ -14,7 +14,6 @@ import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newSearchResponseList
 import com.lagradost.cloudstream3.newSubtitleFile
-import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
@@ -183,19 +182,27 @@ class AniKageProvider : MainAPI() {
             (1..maxOf(count, 1)).toList()
         }
 
-        val episodes = numbers.map { num ->
-            val meta = metaByNum[num]
-            val data = Gson().toJson(AniKageEpisodeData(slug, num, info.anilistId))
-            newEpisode(data) {
+        // The API only exposes aggregate subCount/dubCount (no per-episode flags),
+        // so an episode number belongs to a language's list when it is <= that
+        // count. Each episode payload carries its language; loadLinks plays only
+        // that language, so the Sub list yields sub urls and the Dub list dub urls.
+        fun episodeFor(num: Int, meta: AniKageEpisodeMeta?, lang: String): Episode =
+            newEpisode(Gson().toJson(AniKageEpisodeData(slug, num, info.anilistId, lang))) {
                 this.name = meta?.title?.ifBlank { null } ?: "Episode $num"
                 this.episode = num
                 this.description = cleanHtml(meta?.description)
                 this.posterUrl = meta?.image
                 addDate(meta?.airDate)
             }
-        }
 
-        return newTvSeriesLoadResponse(title, url, type, episodes) {
+        val subEpisodes = numbers
+            .filter { num -> num <= (info.subCount ?: num) }
+            .map { num -> episodeFor(num, metaByNum[num], "sub") }
+        val dubEpisodes = info.dubCount?.let { dubCount ->
+            numbers.filter { num -> num <= dubCount }.map { num -> episodeFor(num, metaByNum[num], "dub") }
+        }.orEmpty()
+
+        return newAnimeLoadResponse(title, url, type) {
             this.posterUrl = info.coverImage?.extraLarge ?: info.coverImage?.large
             this.backgroundPosterUrl = background
             this.logoUrl = logo
@@ -205,6 +212,8 @@ class AniKageProvider : MainAPI() {
             this.score = score
             this.recommendations = recommendations
             this.actors = emptyList()
+            addEpisodes(DubStatus.Subbed, subEpisodes)
+            addEpisodes(DubStatus.Dubbed, dubEpisodes)
         }
     }
 
@@ -239,7 +248,16 @@ class AniKageProvider : MainAPI() {
         val dubIframes = mutableListOf<Iframe>()
         val subIframes = mutableListOf<Iframe>()
 
-        for (lang in listOf("dub", "sub")) {
+        // Series episodes carry the language of the list they were opened from
+        // (AniKageEpisodeData.lang), so only that language is played. Movies and
+        // old cached episodes (lang == null) fall back to both.
+        val langs = when (ep.lang) {
+            "sub" -> listOf("sub")
+            "dub" -> listOf("dub")
+            else -> listOf("dub", "sub")
+        }
+
+        for (lang in langs) {
             val langLabel = if (lang == "sub") "Sub" else "Dub"
             for (server in servers) {
                 val id = server.id ?: continue
@@ -346,6 +364,13 @@ class AniKageProvider : MainAPI() {
         return newAnimeSearchResponse(title, "$mainUrl/anime/info/$slug", typeOf(item.format)) {
             this.posterUrl = item.coverImage?.extraLarge ?: item.coverImage?.large
             item.averageScore?.let { this.score = Score.from10(it / 10.0) }
+            // Dub/sub badge next to the score on the home and search cards.
+            addDubStatus(
+                dubExist = (item.dubCount ?: 0) > 0,
+                subExist = (item.subCount ?: 0) > 0,
+                dubEpisodes = item.dubCount,
+                subEpisodes = item.subCount
+            )
         }
     }
 
@@ -591,6 +616,8 @@ data class AniKageInfo(
     @JsonProperty("startDate") val startDate: String? = null,
     @JsonProperty("totalEpisodes") val totalEpisodes: Int? = null,
     @JsonProperty("episodeCount") val episodeCount: Int? = null,
+    @JsonProperty("subCount") val subCount: Int? = null,
+    @JsonProperty("dubCount") val dubCount: Int? = null,
     @JsonProperty("duration") val duration: Int? = null,
     @JsonProperty("averageScore") val averageScore: Int? = null,
     @JsonProperty("malScore") val malScore: Double? = null,
@@ -629,11 +656,14 @@ data class AniKageEpisodeMeta(
     @JsonProperty("airDate") val airDate: String? = null
 )
 
-// Episode payload passed through CloudStream to loadLinks().
+// Episode payload passed through CloudStream to loadLinks(). `lang` is the
+// dub status of the list the episode was opened from ("sub"/"dub"), or null
+// for movies so loadLinks plays both languages.
 data class AniKageEpisodeData(
     @JsonProperty("slug") val slug: String,
     @JsonProperty("number") val number: Int,
-    @JsonProperty("anilistId") val anilistId: Int? = null
+    @JsonProperty("anilistId") val anilistId: Int? = null,
+    @JsonProperty("lang") val lang: String? = null
 )
 
 // -------------------------------------------------------- Servers/sources

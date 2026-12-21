@@ -14,7 +14,6 @@ import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newSearchResponseList
 import com.lagradost.cloudstream3.newSubtitleFile
-import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -163,9 +162,47 @@ class AniLightProvider : MainAPI() {
         // not started airing yet (NOT_YET_RELEASED) skips the watch-order call:
         // the endpoint answers with the prequel seasons, which would list the
         // earlier seasons' episodes under this unreleased entry.
-        val episodes = mutableListOf<Episode>()
+        val subEpisodes = mutableListOf<Episode>()
+        val dubEpisodes = mutableListOf<Episode>()
         val seasonNames = mutableListOf<SeasonData>()
         val notYetReleased = info.status.equals("NOT_YET_RELEASED", true)
+
+        // Per-episode sub/dub flags (and embed urls) from the watch API decide
+        // which list an episode belongs to; the announced sub/dub totals are the
+        // fallback when the flags are missing. Every episode payload carries its
+        // language, so loadLinks plays only that language.
+        fun isSubbed(ep: AniLightEpisode?, num: Int, subCount: Int?): Boolean = when {
+            ep?.sub != null -> ep?.sub == true
+            ep?.embedUrl?.sub != null -> true
+            else -> num <= (subCount ?: num)
+        }
+
+        fun isDubbed(ep: AniLightEpisode?, num: Int, dubCount: Int?): Boolean = when {
+            ep?.dub != null -> ep?.dub == true
+            ep?.embedUrl?.dub != null -> true
+            else -> num <= (dubCount ?: 0)
+        }
+
+        fun buildEpisode(id: Int, nodeSlug: String, num: Int, ep: AniLightEpisode?, seasonNo: Int?, lang: String): Episode =
+            newEpisode(
+                Gson().toJson(
+                    AniLightEpisodeData(
+                        id = id,
+                        slug = nodeSlug,
+                        number = num,
+                        embedSub = ep?.embedUrl?.sub,
+                        embedDub = ep?.embedUrl?.dub,
+                        lang = lang
+                    )
+                )
+            ) {
+                this.name = ep?.title?.ifBlank { null } ?: "Episode $num"
+                this.episode = num
+                if (seasonNo != null) this.season = seasonNo
+                this.description = cleanHtml(ep?.description)
+                this.posterUrl = episodeThumb(ep?.img)
+                addDate(ep?.airedAt?.substringBefore('T'))
+            }
 
         if (type == TvType.Anime && !notYetReleased) {
             val order = fetchWatchOrder(slug)
@@ -177,28 +214,20 @@ class AniLightProvider : MainAPI() {
                     val seasonName = displayTitle(node.title) ?: "Part $seasonNo"
 
                     val watch = fetchWatch(nodeSlug)
+                    val nodeSubCount = watch?.subEpisodes ?: node.subEpisodes
+                    val nodeDubCount = watch?.dubEpisodes ?: node.dubEpisodes
                     watch?.episodes.orEmpty().forEachIndexed { index, ep ->
                         val num = ep.number ?: (index + 1)
-                        episodes.add(
-                            newEpisode(
-                                Gson().toJson(
-                                    AniLightEpisodeData(
-                                        id = node.id ?: node.anilistId ?: 0,
-                                        slug = nodeSlug,
-                                        number = num,
-                                        embedSub = ep.embedUrl?.sub,
-                                        embedDub = ep.embedUrl?.dub
-                                    )
-                                )
-                            ) {
-                                this.name = ep.title?.ifBlank { null } ?: "Episode $num"
-                                this.episode = num
-                                this.season = seasonNo
-                                this.description = cleanHtml(ep.description)
-                                this.posterUrl = episodeThumb(ep.img)
-                                addDate(ep.airedAt?.substringBefore('T'))
-                            }
-                        )
+                        if (isSubbed(ep, num, nodeSubCount)) {
+                            subEpisodes.add(
+                                buildEpisode(node.id ?: node.anilistId ?: 0, nodeSlug, num, ep, seasonNo, "sub")
+                            )
+                        }
+                        if (isDubbed(ep, num, nodeDubCount)) {
+                            dubEpisodes.add(
+                                buildEpisode(node.id ?: node.anilistId ?: 0, nodeSlug, num, ep, seasonNo, "dub")
+                            )
+                        }
                     }
                     seasonNames.add(SeasonData(seasonNo, seasonName))
                 }
@@ -220,32 +249,25 @@ class AniLightProvider : MainAPI() {
             // knows the announced total, so those entries would be unplayable.
             val count = if (notYetReleased) watched.size
                 else maxOf(watched.size, info.episodes ?: 1, 1)
+            val subCount = watch?.subEpisodes ?: info.subEpisodes
+            val dubCount = watch?.dubEpisodes ?: info.dubEpisodes
             for (index in 0 until count) {
                 val ep = watched.getOrNull(index)
                 val num = ep?.number ?: (index + 1)
-                episodes.add(
-                    newEpisode(
-                        Gson().toJson(
-                            AniLightEpisodeData(
-                                id = info.id ?: info.anilistId ?: 0,
-                                slug = slug,
-                                number = num,
-                                embedSub = ep?.embedUrl?.sub,
-                                embedDub = ep?.embedUrl?.dub
-                            )
-                        )
-                    ) {
-                        this.name = ep?.title?.ifBlank { null } ?: "Episode $num"
-                        this.episode = num
-                        this.description = cleanHtml(ep?.description)
-                        this.posterUrl = episodeThumb(ep?.img)
-                        addDate(ep?.airedAt?.substringBefore('T'))
-                    }
-                )
+                if (isSubbed(ep, num, subCount)) {
+                    subEpisodes.add(
+                        buildEpisode(info.id ?: info.anilistId ?: 0, slug, num, ep, null, "sub")
+                    )
+                }
+                if (isDubbed(ep, num, dubCount)) {
+                    dubEpisodes.add(
+                        buildEpisode(info.id ?: info.anilistId ?: 0, slug, num, ep, null, "dub")
+                    )
+                }
             }
         }
 
-        return newTvSeriesLoadResponse(title, url, TvType.Anime, episodes) {
+        return newAnimeLoadResponse(title, url, TvType.Anime) {
             this.posterUrl = poster
             this.backgroundPosterUrl = background
             this.logoUrl = logo
@@ -255,6 +277,8 @@ class AniLightProvider : MainAPI() {
             this.score = score
             this.recommendations = recommendations
             this.actors = emptyList()
+            addEpisodes(DubStatus.Subbed, subEpisodes)
+            addEpisodes(DubStatus.Dubbed, dubEpisodes)
             addSeasonNames(seasonNames)
         }
     }
@@ -286,8 +310,17 @@ class AniLightProvider : MainAPI() {
             "Referer" to "$mainUrl/"
         )
 
+        // Series episodes carry the language of the list they were opened from
+        // (AniLightEpisodeData.lang), so only that language is played. Movies and
+        // old cached episodes (lang == null) fall back to both.
+        val langs = when (ep.lang) {
+            "sub" -> listOf("sub")
+            "dub" -> listOf("dub")
+            else -> listOf("dub", "sub")
+        }
+
         // Link order: source api dub -> Megaplay dub -> source api sub -> Megaplay sub.
-        for (lang in listOf("dub", "sub")) {
+        for (lang in langs) {
             val langLabel = if (lang == "sub") "Sub" else "Dub"
 
             // Direct streams from the primary (kira) and backup (misa) servers.
@@ -353,6 +386,13 @@ class AniLightProvider : MainAPI() {
             this.posterUrl = item.coverImage?.extraLarge
                 ?: item.coverImage?.large ?: item.tmdb?.poster?.ifBlank { null }
             item.averageScore?.let { this.score = Score.from10(it / 10.0) }
+            // Dub/sub badge next to the score on the home and search cards.
+            addDubStatus(
+                dubExist = (item.dubEpisodes ?: 0) > 0,
+                subExist = (item.subEpisodes ?: 0) > 0,
+                dubEpisodes = item.dubEpisodes,
+                subEpisodes = item.subEpisodes
+            )
         }
     }
 
@@ -415,6 +455,13 @@ class AniLightProvider : MainAPI() {
                     this.posterUrl = item.coverImage?.extraLarge
                         ?: item.coverImage?.large ?: item.tmdb?.poster?.ifBlank { null }
                     item.averageScore?.let { this.score = Score.from10(it / 10.0) }
+                    // Dub/sub badge next to the score on recommendation cards.
+                    addDubStatus(
+                        dubExist = (item.dubEpisodes ?: 0) > 0,
+                        subExist = (item.subEpisodes ?: 0) > 0,
+                        dubEpisodes = item.dubEpisodes,
+                        subEpisodes = item.subEpisodes
+                    )
                 }
             )
         }
@@ -800,13 +847,16 @@ data class AniLightSourcesResponse(
     @JsonProperty("provider") val provider: String? = null
 )
 
-// Episode payload passed through CloudStream to loadLinks().
+// Episode payload passed through CloudStream to loadLinks(). `lang` is the
+// dub status of the list the episode was opened from ("sub"/"dub"), or null
+// for movies so loadLinks plays both languages.
 data class AniLightEpisodeData(
     @JsonProperty("id") val id: Int,
     @JsonProperty("slug") val slug: String,
     @JsonProperty("number") val number: Int,
     @JsonProperty("embedSub") val embedSub: String? = null,
-    @JsonProperty("embedDub") val embedDub: String? = null
+    @JsonProperty("embedDub") val embedDub: String? = null,
+    @JsonProperty("lang") val lang: String? = null
 )
 
 // --------------------------------------------------- TMDB fallback
