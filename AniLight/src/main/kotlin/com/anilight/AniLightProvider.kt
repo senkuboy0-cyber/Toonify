@@ -404,10 +404,12 @@ class AniLightProvider : MainAPI() {
      * the response after load(): addTrailer() appends to `trailers`, which
      * [NoTrailers] refuses, and the countdown UI only shows `nextAiring`
      * when its unixTime is in the future, which the 0 placeholder never is.
+     * nextAiring lives on EpisodeResponse, so movies (not EpisodeResponse)
+     * only get the trailer suppression.
      */
     private fun LoadResponse.suppressTrailersAndCountdown() {
         this.trailers = NoTrailers()
-        this.nextAiring = NextAiring(0, 0)
+        (this as? EpisodeResponse)?.nextAiring = NextAiring(0, 0)
     }
 
     private fun typeOf(format: String?): TvType = when (format?.uppercase()) {
@@ -869,6 +871,7 @@ data class AniLightSourcesResponse(
 private class NoTrailers : AbstractMutableList<TrailerData>() {
     override val size: Int get() = 0
     override fun get(index: Int): TrailerData = throw IndexOutOfBoundsException()
+    override fun set(index: Int, element: TrailerData): TrailerData = throw IndexOutOfBoundsException()
     override fun add(index: Int, element: TrailerData) { /* refuse additions */ }
     override fun removeAt(index: Int): TrailerData = throw IndexOutOfBoundsException()
 }
