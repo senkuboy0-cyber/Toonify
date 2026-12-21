@@ -2,14 +2,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/AniKage.cs3",
         "status": 1,
-        "version": 8,
+        "version": 9,
         "name": "AniKage",
         "internalName": "AniKage",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "AniKage: sub and dub anime series and movies with weekly schedule.",
-        "fileSize": 135055,
+        "fileSize": 136518,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
         "language": "en",
         "tvTypes": [
@@ -18,7 +18,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/refs/heads/main/assets/icons/anikage.png",
         "apiVersion": 1,
-        "fileHash": "sha256-a1a2aac89b83e9dfa447d947257b544cdf3a93a4e32577fb3e2b574d77f8480f"
+        "fileHash": "sha256-db9a58ee68b7ba02247345374ff982509875827b17be56be8f152db78043916e"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/Anikoto.cs3",
@@ -47,14 +47,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/AniLight.cs3",
         "status": 1,
-        "version": 12,
+        "version": 13,
         "name": "AniLight",
         "internalName": "AniLight",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "AniLight: sub and dub anime series and movies with weekly schedule.",
-        "fileSize": 111106,
+        "fileSize": 112093,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
         "language": "en",
         "tvTypes": [
@@ -63,7 +63,7 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/refs/heads/main/assets/icons/anilight.png",
         "apiVersion": 1,
-        "fileHash": "sha256-3aadd97563d8c34a799217fc8821b397f9eca34025d7402db415492ece1b0c00"
+        "fileHash": "sha256-c9810437dcd294d81adfb523af77cae7841a8cb5b4baf48ecd7f843af6fdfebc"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/AnimeDekho.cs3",
