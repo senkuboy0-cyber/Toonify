@@ -1,7 +1,7 @@
-version = 1
+version = 2
 
 cloudstream {
-    language = "en"
+    language = "hi"
     authors = listOf("senkuboy0-cyber")
     description = "AniDisk: Hindi dubbed anime series and movies."
     status = 1

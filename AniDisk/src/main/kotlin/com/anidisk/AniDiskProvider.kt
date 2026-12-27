@@ -79,7 +79,6 @@ private data class SeasonDetail(
     val dubs: List<DubRef>? = null,
     val episodes: List<EpisodeEntry>? = null,
     val packs: List<PackEntry>? = null,
-    @JsonProperty("next_episodes") val nextEpisodes: List<NextEpisode>? = null,
 )
 
 private data class DubRef(
@@ -104,15 +103,6 @@ private data class PackEntry(
     @JsonProperty("link_count") val linkCount: Int? = null,
 )
 
-private data class NextEpisode(
-    @JsonProperty("episode_number") val episodeNumber: Int? = null,
-    val status: String? = null,
-    @JsonProperty("release_at") val releaseAt: String? = null,
-    @JsonProperty("version_name") val versionName: String? = null,
-    @JsonProperty("status_reason") val statusReason: String? = null,
-    @JsonProperty("is_overdue") val isOverdue: Boolean? = null,
-)
-
 // GET /anime/{slug}/season/{n}/episode/{e} -> episode detail (servers live here)
 private data class EpisodeDetail(
     @JsonProperty("content_id") val contentId: Long? = null,
@@ -123,18 +113,7 @@ private data class EpisodeDetail(
     @JsonProperty("air_date") val airDate: String? = null,
     @JsonProperty("episode_rating") val episodeRating: String? = null,
     val img: ImageSet? = null,
-    val links: List<DownloadLink>? = null,
     @JsonProperty("watch_servers") val watchServers: List<ServerRef>? = null,
-)
-
-// Download (non-stream) link group - not used by the player.
-private data class DownloadLink(
-    val quality: String? = null,
-    val size: String? = null,
-    val servers: List<ServerRef>? = null,
-    @JsonProperty("only_hindi") val onlyHindi: Boolean? = null,
-    val note: String? = null,
-    val version: String? = null,
 )
 
 // Server reference shared by every watch endpoint.
@@ -183,9 +162,6 @@ private data class EpisodeData(
 )
 
 // ===========================================================================
-// Provider
-// ===========================================================================
-
 // AniDisk (anidisk.org) - everything runs on the site's public JSON api:
 //   GET /anime?{q,type,language,sort,page}          list / search, paginated
 //   GET /anime/{slug}                               detail (+ movie servers)
@@ -194,11 +170,12 @@ private data class EpisodeData(
 //   GET /watch/{linkServerId}/resolve               embed url of a server
 // Only the "Recommended" grid has no api - it is scraped from the detail
 // page html. Backdrop + title logo come from TMDB by exact name match.
+// ===========================================================================
 class AniDiskProvider : MainAPI() {
     override var mainUrl = "https://anidisk.org"
     override var name = "AniDisk"
     override val hasMainPage = true
-    override var lang = "en"
+    override var lang = "hi"
     override val hasDownloadSupport = true
     override val supportedTypes = setOf(TvType.Anime, TvType.AnimeMovie)
 
@@ -246,25 +223,6 @@ class AniDiskProvider : MainAPI() {
         return newSearchResponseList(results, hasNextPage(res, page))
     }
 
-    // hasNext: page * limit < count.
-    private fun hasNextPage(res: AnimeListResponse?, page: Int): Boolean {
-        val count = res?.count ?: return false
-        return page * (res.limit ?: 20) < count
-    }
-
-    private fun encode(text: String): String =
-        try { URLEncoder.encode(text, "UTF-8") } catch (_: Exception) { text }
-
-    private fun AnimeCard.toSearch(): SearchResponse? {
-        val slug = slug ?: return null
-        val title = animeName ?: return null
-        val type = if (type.equals("movie", true)) TvType.AnimeMovie else TvType.Anime
-        return newAnimeSearchResponse(title, "$mainUrl/anime/$slug", type) {
-            this.posterUrl = poster?.high ?: poster?.mid ?: poster?.low
-            this.score = rating?.toDoubleOrNull()?.let { Score.from10(it) }
-        }
-    }
-
     // ------------------------------------------------------------------ load
     override suspend fun load(url: String): LoadResponse? {
         val slug = url.trimEnd('/').substringAfterLast('/')
@@ -280,7 +238,7 @@ class AniDiskProvider : MainAPI() {
         val tmdb = resolveTmdb(title, isMovie, year)
         val images = tmdb?.let { tmdbImages(it.first, it.second) }
         val logo = images?.bestLogo()
-        val backdrop = images?.bestBackdrop() ?: detail.backdrop?.high
+        val backdrop = images?.bestBackdrop() ?: detail.backdrop?.best()
 
         // Recommendations from the detail page html (no api for them).
         val recommendations = recommendations(detail.slug ?: slug)
@@ -294,7 +252,7 @@ class AniDiskProvider : MainAPI() {
                 this.plot = detail.overview
                 this.year = year
                 this.duration = detail.duration
-                this.score = detail.rating?.toDoubleOrNull()?.let { Score.from10(it) }
+                this.score = detail.rating?.toScore()
                 this.contentRating = detail.ageRating
                 this.tags = detail.genres.orEmpty()
                 this.recommendations = recommendations
@@ -330,15 +288,72 @@ class AniDiskProvider : MainAPI() {
             this.plot = detail.overview
             this.year = year
             this.duration = detail.duration
-            this.score = detail.rating?.toDoubleOrNull()?.let { Score.from10(it) }
+            this.score = detail.rating?.toScore()
             this.contentRating = detail.ageRating
             this.tags = detail.genres.orEmpty()
             this.recommendations = recommendations
         }
     }
 
-    private fun ImageSet?.best(): String? = this?.high ?: this?.mid ?: this?.low
+    // ----------------------------------------------------------- loadLinks
+    // Fully api driven and parallel: every server resolves + extracts at the
+    // same time (amap), so a slow server (Hydrax -> enc-dec.app can take
+    // 5-30s) never delays the links of the other servers.
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val ep = runCatching { Gson().fromJson(data, EpisodeData::class.java) }.getOrNull()
+            ?: return false
 
+        // Movies carry their servers on the detail endpoint, series episodes
+        // on the episode endpoint.
+        val servers: List<ServerRef> = if (ep.season != null && ep.episode != null) {
+            app.get("$api/anime/${ep.slug}/season/${ep.season}/episode/${ep.episode}", headers = ajaxHeaders)
+                .parsedSafe<EpisodeDetail>()?.watchServers.orEmpty()
+        } else {
+            app.get("$api/anime/${ep.slug}", headers = ajaxHeaders)
+                .parsedSafe<AnimeDetail>()?.watchServers.orEmpty()
+        }
+
+        val found = servers.amap { server ->
+            runCatching { extractServer(server, subtitleCallback, callback) }.getOrDefault(false)
+        }
+        return found.any { it }
+    }
+
+    // Resolve one server id to its embed url and run the matching extractor.
+    private suspend fun extractServer(
+        server: ServerRef,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val id = server.linkServerId ?: return false
+        val name = server.name ?: return false
+        val embed = runCatching {
+            app.get("$api/watch/$id/resolve", headers = ajaxHeaders)
+                .parsedSafe<ResolveResponse>()?.embedUrl
+        }.getOrNull() ?: return false
+        if (embed.isNullOrBlank()) return false
+
+        // The server name rides along as a fragment so the extractor can
+        // label the link "EarnVids" / "Hydrax" / "StreamHG".
+        val labelled = "$embed#$name"
+        return when {
+            embed.contains("morencius.com", true) || embed.contains("earnvids", true) ->
+                EarnVids().getUrl(labelled, "$mainUrl/", subtitleCallback, callback)
+            embed.contains("hgcloud", true) || embed.contains("hanerix", true) ->
+                StreamHg().getUrl(labelled, "$mainUrl/", subtitleCallback, callback)
+            embed.contains("abyssplayer", true) || embed.contains("hydrax", true) ->
+                Abyss().getUrl(labelled, "$mainUrl/", subtitleCallback, callback)
+            else ->
+                loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)
+        }
+    }
+
+    // ------------------------------------------------------- recommendations
     // "Recommended" grid of the detail page. The SSR html renders every card
     // as <a href="/anime/{slug}"> ... alt="Title" ... src="poster" ...
     // star-svg 8.8</span>, so slug / title / poster / rating are scraped
@@ -368,7 +383,7 @@ class AniDiskProvider : MainAPI() {
         return out
     }
 
-    // --------------------------------------------------------------- TMDB
+    // ------------------------------------------------------------------ TMDB
     // Step 1: search with the year (primary_release_year / first_air_date_year).
     //         No results -> search again without the year.
     // Step 2: keep only results whose title matches the searched name exactly
@@ -417,26 +432,6 @@ class AniDiskProvider : MainAPI() {
         }.getOrNull().orEmpty()
     }
 
-    // Exact name match over every title TMDB shows for an entry, compared
-    // with punctuation and case normalized.
-    private fun tmdbTitleMatches(result: TmdbResult, query: String): Boolean {
-        val q = normalizeTitle(query)
-        if (q.isBlank()) return false
-        val candidates = listOfNotNull(
-            result.title, result.name, result.originalTitle, result.originalName
-        )
-        return candidates.any { normalizeTitle(it) == q }
-    }
-
-    private fun normalizeTitle(s: String?): String =
-        s.orEmpty().lowercase()
-            .replace(Regex("[^a-z0-9\\s]"), "")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-
-    private fun TmdbResult.yearOf(): Int? =
-        (releaseDate ?: firstAirDate)?.substringBefore("-")?.toIntOrNull()
-
     private suspend fun tmdbImages(id: Int, kind: String): TmdbImages? = runCatching {
         app.get("$tmdbApi/$kind/$id/images?api_key=$tmdbKey&include_image_language=en,null,ja")
             .parsedSafe<TmdbImages>()
@@ -462,6 +457,17 @@ class AniDiskProvider : MainAPI() {
             ?.filePath?.let { "$tmdbImg$it" }
     }
 
+    // Exact name match over every title TMDB shows for an entry, compared
+    // with punctuation and case normalized.
+    private fun tmdbTitleMatches(result: TmdbResult, query: String): Boolean {
+        val q = normalizeTitle(query)
+        if (q.isBlank()) return false
+        val candidates = listOfNotNull(
+            result.title, result.name, result.originalTitle, result.originalName
+        )
+        return candidates.any { normalizeTitle(it) == q }
+    }
+
     // Removes (...) / [...], season / part markers, Final, OVA and specials
     // from a site title before it goes into the TMDB search.
     private fun cleanTitle(raw: String): String {
@@ -477,53 +483,36 @@ class AniDiskProvider : MainAPI() {
         return clean.trim().trimEnd(':', '-').trim()
     }
 
-    // ----------------------------------------------------------- loadLinks
-    // Fully api driven: movies read watch_servers off the detail endpoint,
-    // series episodes off the episode endpoint, and every server id resolves
-    // through /watch/{id}/resolve to an embed url.
-    override suspend fun loadLinks(
-        data: String,
-        isCasting: Boolean,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val ep = runCatching { Gson().fromJson(data, EpisodeData::class.java) }.getOrNull()
-            ?: return false
+    // -------------------------------------------------------------- helpers
+    private fun hasNextPage(res: AnimeListResponse?, page: Int): Boolean {
+        val count = res?.count ?: return false
+        return page * (res.limit ?: 20) < count
+    }
 
-        val servers: List<ServerRef> = if (ep.season != null && ep.episode != null) {
-            app.get("$api/anime/${ep.slug}/season/${ep.season}/episode/${ep.episode}", headers = ajaxHeaders)
-                .parsedSafe<EpisodeDetail>()?.watchServers.orEmpty()
-        } else {
-            app.get("$api/anime/${ep.slug}", headers = ajaxHeaders)
-                .parsedSafe<AnimeDetail>()?.watchServers.orEmpty()
+    private fun encode(text: String): String =
+        try { URLEncoder.encode(text, "UTF-8") } catch (_: Exception) { text }
+
+    private fun ImageSet?.best(): String? = this?.high ?: this?.mid ?: this?.low
+
+    private fun TmdbResult.yearOf(): Int? =
+        (releaseDate ?: firstAirDate)?.substringBefore("-")?.toIntOrNull()
+
+    private fun normalizeTitle(s: String?): String =
+        s.orEmpty().lowercase()
+            .replace(Regex("[^a-z0-9\\s]"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    private fun String?.toScore(): Score? =
+        toDoubleOrNull()?.let { Score.from10(it) }
+
+    private fun AnimeCard.toSearch(): SearchResponse? {
+        val slug = slug ?: return null
+        val title = animeName ?: return null
+        val type = if (type.equals("movie", true)) TvType.AnimeMovie else TvType.Anime
+        return newAnimeSearchResponse(title, "$mainUrl/anime/$slug", type) {
+            this.posterUrl = poster?.best()
+            this.score = rating?.toScore()
         }
-
-        var found = false
-        for (server in servers) {
-            val id = server.linkServerId ?: continue
-            val name = server.name ?: continue
-            val embed = runCatching {
-                app.get("$api/watch/$id/resolve", headers = ajaxHeaders)
-                    .parsedSafe<ResolveResponse>()?.embedUrl
-            }.getOrNull() ?: continue
-            if (embed.isNullOrBlank()) continue
-
-            // The server name rides along as a fragment so the extractor can
-            // label the link "EarnVids" / "Hydrax" / "StreamHG".
-            val labelled = "$embed#$name"
-            runCatching {
-                when {
-                    embed.contains("morencius.com", true) || embed.contains("earnvids", true) ->
-                        EarnVids().getUrl(labelled, "$mainUrl/", subtitleCallback, callback)
-                    embed.contains("hgcloud", true) || embed.contains("hanerix", true) ->
-                        StreamHg().getUrl(labelled, "$mainUrl/", subtitleCallback, callback)
-                    embed.contains("abyssplayer", true) || embed.contains("hydrax", true) ->
-                        Abyss().getUrl(labelled, "$mainUrl/", subtitleCallback, callback)
-                    else ->
-                        loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)
-                }
-            }.onSuccess { found = true }
-        }
-        return found
     }
 }
