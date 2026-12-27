@@ -41,6 +41,7 @@ jobs:
           ./gradlew Anikoto:make
           ./gradlew AniKage:make
           ./gradlew AniLight:make
+          ./gradlew AniDisk:make
           ./gradlew makePluginsJson
 
           mkdir -p build_output
@@ -53,6 +54,7 @@ jobs:
           cp Anikoto/build/*.cs3 build_output/ || true
           cp AniKage/build/*.cs3 build_output/ || true
           cp AniLight/build/*.cs3 build_output/ || true
+          cp AniDisk/build/*.cs3 build_output/ || true
           cp build/plugins.json build_output/plugins.json
 
           echo '{
