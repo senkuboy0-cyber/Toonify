@@ -341,7 +341,7 @@ class AniDiskProvider : MainAPI() {
         // The server name rides along as a fragment so the extractor can
         // label the link "EarnVids" / "Hydrax" / "StreamHG".
         val labelled = "$embed#$name"
-        return when {
+        when {
             embed.contains("morencius.com", true) || embed.contains("earnvids", true) ->
                 EarnVids().getUrl(labelled, "$mainUrl/", subtitleCallback, callback)
             embed.contains("hgcloud", true) || embed.contains("hanerix", true) ->
@@ -349,8 +349,9 @@ class AniDiskProvider : MainAPI() {
             embed.contains("abyssplayer", true) || embed.contains("hydrax", true) ->
                 Abyss().getUrl(labelled, "$mainUrl/", subtitleCallback, callback)
             else ->
-                loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)
+                return loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)
         }
+        return true
     }
 
     // ------------------------------------------------------- recommendations
@@ -504,7 +505,7 @@ class AniDiskProvider : MainAPI() {
             .trim()
 
     private fun String?.toScore(): Score? =
-        toDoubleOrNull()?.let { Score.from10(it) }
+        this?.toDoubleOrNull()?.let { Score.from10(it) }
 
     private fun AnimeCard.toSearch(): SearchResponse? {
         val slug = slug ?: return null
