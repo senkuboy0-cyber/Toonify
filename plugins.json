@@ -2,14 +2,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/AniDisk.cs3",
         "status": 1,
-        "version": 2,
+        "version": 3,
         "name": "AniDisk",
         "internalName": "AniDisk",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "AniDisk: Hindi dubbed anime series and movies.",
-        "fileSize": 55176,
+        "fileSize": 55748,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/Toonify",
         "language": "hi",
         "tvTypes": [
@@ -18,10 +18,10 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/refs/heads/main/assets/icons/anidisk.png",
         "apiVersion": 1,
-        "fileHash": "sha256-39753905d59a89c1fa9baacf3a8e3d10d4f8b22764f72ed4b1f605f2fedd0df3",
-        "jarFileSize": 253066,
+        "fileHash": "sha256-b7d2e2f1a73d7dbbd946aede9a787ae6be8f66c95edff96d8df8bd5cd54ff1f5",
+        "jarFileSize": 256429,
         "jarUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/AniDisk.jar",
-        "jarHash": "sha256-a628ba62f82bba7b46bc867afb23cc6612252bc8d5a438852b38a40b35d4633e"
+        "jarHash": "sha256-152dc5c18d879b9fabff26c4b9b877e723ed476a8213ad1eee8563c8b5d59f14"
     },
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/Toonify/builds/AniKage.cs3",
