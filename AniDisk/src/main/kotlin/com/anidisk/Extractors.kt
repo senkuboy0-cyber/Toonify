@@ -37,12 +37,19 @@ internal fun splitLabel(url: String): Pair<String, String?> {
 //              "hls2":"https://HOST.cdn.com/hls2/.../master.m3u8?t=.."};
 //   jwplayer("vplayer").setup({
 //     sources:[{file:links.hls4||links.hls3||links.hls2,type:"hls"}],
-//     tracks:[{file:"https://.../xxx_eng.vtt",label:"English",kind:"captions"}, ...]
+//     tracks:[
+//       {file:"/dl?op=get_slides&...",kind:"thumbnails"},          (sprite - skip)
+//       {file:"https://HOST/vtt/01/123/xxx_eng.vtt",label:"English",kind:"captions"}
+//     ]
 //   });
 //
 // The absolute hls2/hls3 entries are picked (the hls4 relative one only
 // works from the embed host itself), and every captions track is forwarded.
-// Verified live: morencius.com/embed/{id} and hanerix.com/e/{id}.
+//
+// Subtitle notes (bug fix): the caption url extension varies between
+// uploads - ".vtt" on most files but ".get" on others - and the label can
+// sit before or after the file. Any absolute track url ending in .vtt /
+// .srt / .get is accepted; thumbnail (seekbar sprite) tracks are skipped.
 internal suspend fun jwPackedUrl(
     api: ExtractorApi,
     url: String,
@@ -60,6 +67,7 @@ internal suspend fun jwPackedUrl(
         .find(page.text)?.value ?: return
     val unpacked = JsUnpacker(packed).unpack() ?: return
 
+    // ------------------------------------------------------------- video
     // Absolute master playlists first: hls2 / hls3 are absolute urls, hls4 is
     // usually a relative path that only resolves on the embed host itself.
     val hlsLinks = Regex(""""(hls\d)"\s*:\s*"(https?://[^"]+)"""")
@@ -81,15 +89,16 @@ internal suspend fun jwPackedUrl(
         }
     )
 
-    // Captions tracks. The label can sit before or after the file, and
-    // thumbnail (seekbar sprite) tracks must be skipped.
-    for (m in Regex("""\{[^{}]*file\s*:\s*"(https?://[^"]+\.vtt[^"]*)"[^{}]*}""")
+    // ---------------------------------------------------------- subtitles
+    for (m in Regex("""\{[^{}]*file\s*:\s*"(https?://[^"]+?\.(?:vtt|srt|get)(?:\?[^"]*)?)"[^{}]*}""")
         .findAll(unpacked)) {
         val track = m.groupValues[0]
+        // Seekbar sprite / preview tracks must be skipped, only captions pass.
         if (track.contains("kind") && !track.contains("captions")) continue
         val subUrl = m.groupValues[1]
         val trackLabel = Regex("""label\s*:\s*"([^"]*)"""").find(track)?.groupValues?.get(1)
             ?: subUrl.substringAfterLast('_').substringBefore('.').uppercase()
+        @Suppress("DEPRECATION")
         subtitleCallback.invoke(SubtitleFile(trackLabel.ifBlank { "English" }, subUrl))
     }
 }
@@ -139,13 +148,15 @@ class StreamHg : ExtractorApi() {
 // Hydrax (player.abyssplayer.com)
 // ===========================================================================
 // 1. The embed page carries  const datas = "<base64 blob>"
-// 2. The blob decrypts through the public enc-dec.app API (the exact sora
-//    token it builds is not reproducible locally)
+// 2. The blob decrypts through the public enc-dec.app API (the exact token
+//    it builds is not reproducible locally)
 // 3. result.sources[] -> one mp4 per quality (360p/720p/1080p, status=true)
 // The mp4 urls answer 403 without a hydrax referer, so the referer header
 // rides along on every link. enc-dec.app is slow at times (5-30s, occasional
 // 504), therefore the call is retried and the provider extracts servers in
 // parallel so a slow Hydrax never blocks the other servers.
+// The decrypted payload only carries mp4 sources - this server has no
+// subtitle tracks of its own.
 class Abyss : ExtractorApi() {
     override var name = "Hydrax"
     override var mainUrl = "https://player.abyssplayer.com"

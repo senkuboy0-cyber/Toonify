@@ -190,13 +190,18 @@ class AniDiskProvider : MainAPI() {
         "Referer" to "$mainUrl/"
     )
 
+    // Custom extractors of this extension, held as single instances.
+    private val earnVids = EarnVids()
+    private val streamHg = StreamHg()
+    private val abyss = Abyss()
+
     // ------------------------------------------------------------- main page
     // data = query string fragments of the api. Every category is paginated:
     // the api answers with { count } and page size = limit (20), so
     // hasNextPage is page * limit < count.
     override val mainPage = mainPageOf(
-        "sort=trending_all" to "Most Popular",
         "sort=latest" to "Latest Added",
+        "sort=trending_all" to "Most Popular",
         "type=tv" to "TV Series",
         "type=movie" to "Movies",
         "language=hindi" to "Hindi Dubbed",
@@ -254,7 +259,6 @@ class AniDiskProvider : MainAPI() {
                 this.duration = detail.duration
                 this.score = detail.rating?.toScore()
                 this.contentRating = detail.ageRating
-                this.tags = detail.genres.orEmpty()
                 this.recommendations = recommendations
             }
         }
@@ -290,7 +294,6 @@ class AniDiskProvider : MainAPI() {
             this.duration = detail.duration
             this.score = detail.rating?.toScore()
             this.contentRating = detail.ageRating
-            this.tags = detail.genres.orEmpty()
             this.recommendations = recommendations
         }
     }
@@ -341,17 +344,31 @@ class AniDiskProvider : MainAPI() {
         // The server name rides along as a fragment so the extractor can
         // label the link "EarnVids" / "Hydrax" / "StreamHG".
         val labelled = "$embed#$name"
+        return invokeExtractor(labelled, subtitleCallback, callback)
+    }
+
+    // Route an embed url to this extension's own extractors; anything the
+    // extractors do not know falls through to the app's built-in ones.
+    private suspend fun invokeExtractor(
+        url: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean = try {
+        val embed = splitLabel(url).first
         when {
-            embed.contains("morencius.com", true) || embed.contains("earnvids", true) ->
-                EarnVids().getUrl(labelled, "$mainUrl/", subtitleCallback, callback)
-            embed.contains("hgcloud", true) || embed.contains("hanerix", true) ->
-                StreamHg().getUrl(labelled, "$mainUrl/", subtitleCallback, callback)
-            embed.contains("abyssplayer", true) || embed.contains("hydrax", true) ->
-                Abyss().getUrl(labelled, "$mainUrl/", subtitleCallback, callback)
-            else ->
-                return loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)
+            embed.contains("morencius", true) || embed.contains("earnvids", true) -> {
+                earnVids.getUrl(url, "$mainUrl/", subtitleCallback, callback); true
+            }
+            embed.contains("hgcloud", true) || embed.contains("hanerix", true) || embed.contains("streamhg", true) -> {
+                streamHg.getUrl(url, "$mainUrl/", subtitleCallback, callback); true
+            }
+            embed.contains("abyssplayer", true) || embed.contains("hydrax", true) -> {
+                abyss.getUrl(url, "$mainUrl/", subtitleCallback, callback); true
+            }
+            else -> loadExtractor(embed, "$mainUrl/", subtitleCallback, callback)
         }
-        return true
+    } catch (e: Exception) {
+        false
     }
 
     // ------------------------------------------------------- recommendations
